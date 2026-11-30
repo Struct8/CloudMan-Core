@@ -303,6 +303,74 @@ apply_with_transient_retry() {
 }
 
 # ==============================================================================
+# Lets a removed block run the command it left in the state, before the apply.
+#
+# WHY. Some resources need a step their provider does not take when it deletes
+# them, and the generators write that step as a destroy-time `local-exec` of a
+# `terraform_data` beside the resource. Terraform drops a destroy-time
+# provisioner together with its block, so removing the component from the
+# diagram and applying deleted the resource without the step: on 2026-11-30 the
+# apply of an OCI identity domain stopped with 412 on DeleteDomain, because OCI
+# deletes only an inactive domain. Terraform 1.7 has `removed` blocks, and 1.9
+# provisioners inside them; this engine runs 1.5.7.
+#
+# WHAT IT DOES. Only when the state holds a `struct8_on_delete` field, it plans
+# without refresh, reads the plan as JSON, and asks
+# scripts/removed-resource-commands.mjs which removed blocks qualify. That
+# script writes $REMOVED_RESOURCE_FILE, which declares each of them again with
+# `count = 0` and a destroy-time provisioner that runs the command kept in the
+# state. Terraform then deletes the block as a destroy would, in the order of
+# the state: after what depends on it, before what it depends on. The contract
+# with the generators, and what qualifies, are written in that script.
+#
+# WHAT IT DOES NOT DO. It never stops the apply: when the plan, its JSON or the
+# script fails, it prints why and the apply runs as it did before this step.
+# It runs no command itself, and it runs on apply only: a plan shows the same
+# deletes without the file, and a destroy is not covered.
+#
+# The file starts with no dot because Terraform skips such files, and it is
+# removed after the apply, whatever its outcome.
+# ==============================================================================
+REMOVED_RESOURCE_COMMANDS="$ENGINE_PATH/scripts/removed-resource-commands.mjs"
+REMOVED_RESOURCE_FILE="struct8_engine_removed_resources.tf"
+
+write_removed_resource_commands() {
+    local label="$1" work status=0 verdict
+    rm -f "./$REMOVED_RESOURCE_FILE"
+
+    # A file, and not `state pull | grep -q`: grep stops reading at the first
+    # match, and under pipefail the write that then fails turns the test false.
+    work="$(mktemp -d)" || return 0
+    terraform state pull > "$work/state.json" 2>/dev/null || true
+    if ! grep -q '"struct8_on_delete"' "$work/state.json" 2>/dev/null; then
+        rm -rf "$work"
+        return 0
+    fi
+
+    echo -e "${YELLOW}🔎 ${label} The state holds commands for removed blocks. Planning without refresh to find the blocks this apply deletes...${NC}"
+    # -lock=false: a read of the state, and the apply takes the lock right after.
+    terraform plan -input=false -refresh=false -lock=false -out="$work/removed.tfplan" > "$work/plan.log" 2>&1 || status=$?
+    if [ $status -eq 0 ]; then
+        terraform show -json "$work/removed.tfplan" > "$work/removed.json" 2>> "$work/plan.log" || status=$?
+    fi
+    if [ $status -ne 0 ]; then
+        echo -e "${YELLOW}⚠️ ${label} The plan for removed blocks failed, and the apply runs without their commands. Last lines:${NC}"
+        tail -n 20 "$work/plan.log" || true
+        rm -rf "$work"
+        return 0
+    fi
+
+    if ! verdict=$(node "$REMOVED_RESOURCE_COMMANDS" "$work/removed.json" "./$REMOVED_RESOURCE_FILE" 2>&1); then
+        rm -f "./$REMOVED_RESOURCE_FILE"
+        echo -e "${YELLOW}⚠️ ${label} The apply runs without the commands of removed blocks: ${verdict}${NC}"
+    elif [ -n "$verdict" ]; then
+        echo "$verdict"
+    fi
+    rm -rf "$work"
+    return 0
+}
+
+# ==============================================================================
 # Hands a file to the workflow's publish step.
 #
 # WHY THIS INDIRECTION EXISTS
@@ -2102,8 +2170,10 @@ run_terraform_process() {
           # NA HORA e a linha seguinte nunca roda. O valor ficava sempre 0, e não
           # havia onde publicar a falha. É o mesmo achado já documentado dentro de
           # `run_tf_with_stale_lock_recovery`.
+          write_removed_resource_commands "$label"
           APPLY_STATUS=0
           apply_with_transient_retry "$label" || APPLY_STATUS=$?
+          rm -f "./$REMOVED_RESOURCE_FILE"
 
           if [ $APPLY_STATUS -ne 0 ]; then
               publish_apply_failure "$path" apply "./.struct8-live.log"

@@ -86,3 +86,9 @@ jobs:
 
       - name: The apply runs once more after a transient error
         run: bash scripts/apply-retry.test.sh
+
+      - name: Which removed blocks run the command they left in the state
+        run: node scripts/removed-resource-commands.test.mjs
+
+      - name: A removed block runs its command during the apply
+        run: bash scripts/removed-resource-commands.test.sh

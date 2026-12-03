@@ -30,6 +30,9 @@ jobs:
       - name: The engine action has the steps of engine.yml
         run: node scripts/engine-run-parity.test.mjs
 
+      - name: Which engine commit a run accepts
+        run: bash scripts/engine-commit.test.sh
+
       - name: Only the named secret slots reach the pipeline
         run: node scripts/secret-slots.test.mjs
 

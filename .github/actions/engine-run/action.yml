@@ -86,8 +86,8 @@ inputs:
     default: "us-east-1"
   engine_ref:
     description: >-
-      Channel of the engine scripts used when the manifest names none. Same
-      meaning and default as the engine.yml input.
+      Channel of the engine scripts, or a full commit of devlocal, used when
+      the manifest names none. Same meaning and default as the engine.yml input.
     required: false
     default: "main"
   secret_names:
@@ -209,9 +209,11 @@ runs:
         case "$ENGINE_REF" in
           devlocal|dev|test|alpha|main) ;;
           *)
-            echo "❌ Engine channel '$ENGINE_REF' is not one this engine serves."
-            echo "   Served today: devlocal, dev, test, alpha, main."
-            exit 1
+            if ! [[ "$ENGINE_REF" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "❌ Engine channel '$ENGINE_REF' is not one this engine serves."
+              echo "   Served today: devlocal, dev, test, alpha, main, or a full commit of devlocal."
+              exit 1
+            fi
             ;;
         esac
         echo "⚙️ Engine scripts channel: $ENGINE_REF"
@@ -278,11 +280,48 @@ runs:
         path: .struct8-engine
         ref: ${{ steps.manifest_check.outputs.engine_ref || inputs.engine_ref }}
         token: ${{ steps.gatekeeper.outputs.token || github.token }}
+        fetch-depth: 0
+    # Why each of the next two steps exists is in engine.yml.
+    - name: 🔒 Verify Engine Commit
+      if: steps.manifest_check.outputs.skip != 'true'
+      shell: bash
+      env:
+        ENGINE_DIR: .struct8-engine
+        ENGINE_REF_REQUESTED: ${{ steps.manifest_check.outputs.engine_ref || inputs.engine_ref }}
+      run: |
+        ENGINE_HEAD=$(git -C "$ENGINE_DIR" rev-parse HEAD)
+        case "$ENGINE_REF_REQUESTED" in
+          devlocal|dev|test|alpha|main) ;;
+          *)
+            if ! [[ "$ENGINE_REF_REQUESTED" =~ ^[0-9a-f]{40}$ ]] \
+              || [ "$ENGINE_HEAD" != "$ENGINE_REF_REQUESTED" ] \
+              || ! git -C "$ENGINE_DIR" merge-base --is-ancestor "$ENGINE_HEAD" refs/remotes/origin/devlocal; then
+              rm -rf "$ENGINE_DIR"
+              echo "❌ The engine '$ENGINE_REF_REQUESTED' is neither a channel nor a commit of the devlocal branch of Struct8/CloudMan-Core."
+              exit 1
+            fi
+            ;;
+        esac
+        echo "⚙️ Engine scripts: $ENGINE_REF_REQUESTED, commit $ENGINE_HEAD"
+    - name: 🔢 Engine Terraform Version
+      id: terraform_version
+      if: steps.manifest_check.outputs.skip != 'true' && steps.manifest_check.outputs.action != 'traffic'
+      shell: bash
+      run: |
+        VERSION=1.5.7
+        if [ -f .struct8-engine/terraform-version ]; then
+          VERSION=$(tr -d '[:space:]' < .struct8-engine/terraform-version)
+        fi
+        if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+          echo "❌ terraform-version in the engine holds '$VERSION', which is not a Terraform version."
+          exit 1
+        fi
+        echo "version=$VERSION" >> $GITHUB_OUTPUT
     - name: 🛠️ Setup Terraform
       if: steps.manifest_check.outputs.skip != 'true' && steps.manifest_check.outputs.action != 'traffic'
       uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3.1.2
       with:
-        terraform_version: "1.5.7"  # Adicione esta linha
+        terraform_version: ${{ steps.terraform_version.outputs.version }}
         terraform_wrapper: false    # Recomendado para scripts bash complexos como o seu
     - name: 🚀 Run Modular Pipeline
       if: steps.manifest_check.outputs.skip != 'true'

@@ -162,7 +162,8 @@ check "the config is copied too" "1" "$(grep -c '^\[profile backend\]' "$(dirnam
 echo "▸ The manifest field reaches run_terraform_process"
 plain=$(tr -d '\r' < "$PIPELINE")
 check "the scheduler and the stage loop read .credentials" "2" "$(printf '%s\n' "$plain" | grep -c "jq -c '.credentials // \[\]'")"
-check "the scheduler passes it" "1" "$(printf '%s\n' "$plain" | grep -c '"${SCH_STATE_RM\[$k\]}" "${SCH_CREDENTIALS\[$k\]}"$')"
+# The call goes on to a ninth argument, the move to another state.
+check "the scheduler passes it" "1" "$(printf '%s\n' "$plain" | grep -c '"${SCH_STATE_RM\[$k\]}" "${SCH_CREDENTIALS\[$k\]}" \\$')"
 check "both calls of the stage loop pass it" "2" "$(printf '%s\n' "$plain" | grep -c '"$traffic" "$state_rm_addresses" "$credentials"')"
 check "run_terraform_process takes it as the eighth argument" "1" "$(printf '%s\n' "$plain" | grep -c '^    local credentials_json=${8:-\[\]}$')"
 

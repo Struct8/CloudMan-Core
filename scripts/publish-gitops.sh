@@ -167,6 +167,44 @@ if [ -f "$GITHUB_WORKSPACE/.needs_scan_commit" ]; then
   fi
 fi
 
+# 1c'. THE CLUSTER SCAN'S LISTING
+#
+# The same transport as the account's inventory, for the same reason: Struct8
+# fetches it with the call that fetches generated_resources. It holds the Helm
+# releases and the namespaces of one cluster, and the objects of the namespaces
+# the scope chose; never the values of a release, the content of a Secret or the
+# Helm values of an Argo CD Application (scan-cluster.mjs leaves them out).
+if [ -f "$GITHUB_WORKSPACE/.needs_cluster_scan_commit" ]; then
+  echo "🔎 Cluster scan finished. Saving the listing to the repository..."
+  compress_alongside cluster_inventory.json
+  git add -- '*cluster_inventory.json' '*cluster_inventory.json.gz'
+
+  if ! git diff --staged --quiet; then
+    git commit -m "chore: cluster scan listing awaiting CloudMan review [skip ci]"
+    push_with_retry "cluster scan listing"
+    echo "✅ Cluster scan listing pushed to the repository."
+  fi
+fi
+
+# 1c''. THE CHART COMPARISON
+#
+# The same transport again: Struct8 fetches the result with the call that
+# fetches the listing. It holds, per object of a Kubernetes environment's
+# manifests, whether a sync would leave it as it is, change it, create it, or be
+# refused, and the fields it would change; never the value of a Secret, nor the
+# last-applied annotation that would hold one (compare-chart.mjs leaves them out).
+if [ -f "$GITHUB_WORKSPACE/.needs_chart_comparison_commit" ]; then
+  echo "🔎 Chart comparison finished. Saving the result to the repository..."
+  compress_alongside chart_comparison.json
+  git add -- '*chart_comparison.json' '*chart_comparison.json.gz'
+
+  if ! git diff --staged --quiet; then
+    git commit -m "chore: chart comparison awaiting CloudMan review [skip ci]"
+    push_with_retry "chart comparison"
+    echo "✅ Chart comparison pushed to the repository."
+  fi
+fi
+
 # 1d. THE DEPENDENCY LOCK
 #
 # `.terraform.lock.hcl` beside a state's main.tf: the checksums of the

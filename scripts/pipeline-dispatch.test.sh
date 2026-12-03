@@ -80,16 +80,20 @@ check "apply reaches the apply branch"      "BRANCH_2" "$(fired apply)"
 check "import reaches the draft branch"     "BRANCH_3" "$(fired import)"
 check "read reaches THE SAME branch"        "BRANCH_3" "$(fired read)"
 check "scan reaches the scan branch"        "BRANCH_4" "$(fired scan)"
-check "destroy reaches the destroy branch"  "BRANCH_5" "$(fired destroy)"
+check "scan_cluster reaches its own branch" "BRANCH_5" "$(fired scan_cluster)"
+check "compare_chart reaches its own branch" "BRANCH_6" "$(fired compare_chart)"
+check "destroy reaches the destroy branch"  "BRANCH_7" "$(fired destroy)"
 
 # The one that used to pass in silence.
-check "an unknown action reaches the else"  "BRANCH_6" "$(fired quietly-wrong)"
-check "an empty action reaches it too"      "BRANCH_6" "$(fired '')"
+check "an unknown action reaches the else"  "BRANCH_8" "$(fired quietly-wrong)"
+check "an empty action reaches it too"      "BRANCH_8" "$(fired '')"
+check "scan-cluster, with a hyphen, is not the cluster scan" "BRANCH_8" "$(fired scan-cluster)"
+check "compare-chart, with a hyphen, is not the comparison" "BRANCH_8" "$(fired compare-chart)"
 
-# Five conditions plus the else, which is the sixth marker but not an `elif`.
+# Seven conditions plus the else, which is the eighth marker but not an `elif`.
 # Here so that a branch added without a case above fails this instead of being
 # routed by an expectation nobody wrote.
-check "and the chain has exactly the five conditions this test knows about" "5" "$branch_count"
+check "and the chain has exactly the seven conditions this test knows about" "7" "$branch_count"
 
 # ------------------------------------------------- the init skip, structurally
 #
@@ -99,6 +103,17 @@ check "and the chain has exactly the five conditions this test knows about" "5" 
 init_guard=$(awk '/PASSO 1: TERRAFORM INIT/{f=1} f && /PASSO 2: PREPARA/{exit} f' "$PIPELINE" \
   | grep -c 'if \[ "$action" == "scan" \]; then')
 check "a scan skips terraform init, which has nothing to initialise" "1" "$init_guard"
+
+cluster_init=$(awk '/PASSO 1: TERRAFORM INIT/{f=1} f && /PASSO 2: PREPARA/{exit} f' "$PIPELINE" \
+  | grep -c 'elif \[ "\$action" == "scan_cluster" \]; then')
+check "the cluster scan skips it too -- its folder holds no Terraform either" "1" "$cluster_init"
+
+compare_init=$(awk '/PASSO 1: TERRAFORM INIT/{f=1} f && /PASSO 2: PREPARA/{exit} f' "$PIPELINE" \
+  | grep -c 'elif \[ "\$action" == "compare_chart" \]; then')
+check "the chart comparison skips it too -- its folder holds manifests, not Terraform" "1" "$compare_init"
+
+cluster_backend=$(grep -cE '^        scan\|scan_cluster\|compare_chart\|traffic\) return 0 ;;' "$PIPELINE")
+check "and both run with no backend, like the account scan" "1" "$cluster_backend"
 
 traffic_init=$(awk '/PASSO 1: TERRAFORM INIT/{f=1} f && /PASSO 2: PREPARA/{exit} f' "$PIPELINE" \
   | grep -c 'elif \[ "\$action" == "traffic" \]; then')
@@ -111,9 +126,11 @@ check "traffic skips it too -- the folder HAS Terraform, and the write does not 
 # operation. Asserted so that removing that exit shows up HERE -- without it,
 # `traffic` falls through to the else and gets reported as an action the engine
 # does not know, which is the opposite of true.
-traffic_exit=$(awk '/PASSO 2: PREPARA/{f=1} f && /PASSO 3: EXECU/{exit} f' "$PIPELINE" \
-  | grep -cE 'if \[ "\$action" == "traffic" \]; then|^            exit 0$')
-check "traffic runs and exits before PASSO 3, so it never reaches the chain" "2" "$traffic_exit"
+# Its own `exit 0`, inside its `if`: the move to another state exits in the
+# same stretch, just above.
+traffic_exit=$(awk '/PASSO 2: PREPARA/{f=1} f && /PASSO 3: EXECU/{exit} f' "$PIPELINE" | tr -d '\r' \
+  | awk '/^        if \[ "\$action" == "traffic" \]; then$/{t=1; next} t && /^            exit 0$/{e=1} t && /^        fi$/{t=0} END{print e ? "yes" : "no"}')
+check "traffic runs and exits before PASSO 3, so it never reaches the chain" "yes" "$traffic_exit"
 
 # ------------------------------------------ state_rm leaves before the chain
 #
@@ -123,11 +140,23 @@ check "traffic runs and exits before PASSO 3, so it never reaches the chain" "2"
 # cloud is what fails. Removing the exit sends it to the else.
 init_to_passo2=$(awk '/PASSO 1: TERRAFORM INIT/{f=1} f && /PASSO 2: PREPARA/{exit} f' "$PIPELINE" | tr -d '\r')
 state_rm_exit=$(printf '%s\n' "$init_to_passo2" \
-  | grep -cE '^        if \[ "\$action" == "state_rm" \]; then$|^            remove_from_state "\$path" "\$state_rm_addresses" "\$label" \|\| exit \$\?$|^            exit 0$')
-check "state_rm runs and exits before PASSO 2, so it signs in to nothing and never reaches the chain" "3" "$state_rm_exit"
+  | grep -cE '^        if \[ "\$action" == "state_rm" \] && ! is_state_move "\$state_mv_json"; then$|^            remove_from_state "\$path" "\$state_rm_addresses" "\$label" "" "\$repo_root" \|\| exit \$\?$|^            exit 0$')
+check "state_rm without a move runs and exits before PASSO 2, so it signs in to nothing and never reaches the chain" "3" "$state_rm_exit"
 
-state_rm_after_init=$(printf '%s\n' "$init_to_passo2" | awk '/INIT_STATUS -ne 0/{i=NR} /"\$action" == "state_rm" \]; then$/ && /^        if/{s=NR} END{print (i && s && i < s) ? "yes" : "no"}')
+state_rm_after_init=$(printf '%s\n' "$init_to_passo2" | awk '/INIT_STATUS -ne 0/{i=NR} /"\$action" == "state_rm" \] && ! is_state_move/ && /^        if/{s=NR} END{print (i && s && i < s) ? "yes" : "no"}')
 check "and only after init has reached the state" "yes" "$state_rm_after_init"
+
+# A move plans both states before it writes them, and a plan reads the cloud:
+# it leaves after the sign-in of PASSO 2, before the traffic split and the
+# chain. Removing that exit sends it to the else.
+passo2_to_passo3=$(awk '/PASSO 2: PREPARA/{f=1} f && /PASSO 3: EXECU/{exit} f' "$PIPELINE" | tr -d '\r')
+move_exit=$(printf '%s\n' "$passo2_to_passo3" | awk '
+  /^            sign_in_providers_left_in_state "\$label"$/ {s=NR}
+  /^        if \[ "\$action" == "state_rm" \]; then$/ {m=NR}
+  /^            remove_from_state "\$path" "\$state_rm_addresses" "\$label" "\$state_mv_json" "\$repo_root" \|\| exit \$\?$/ {r=NR}
+  /^        if \[ "\$action" == "traffic" \]; then$/ {t=NR}
+  END {print (s && m && r && t && s < m && m < r && r < t) ? "yes" : "no"}')
+check "a move runs and exits after the sign-in of PASSO 2, before traffic and the chain" "yes" "$move_exit"
 
 # ---------------------------------- the sign-in for providers left in the state
 #
@@ -146,8 +175,8 @@ check "the sign-in for providers left in the state sits between additional_auth 
 # The list a client reads when their engine is older than the action the app
 # sent. Naming only what the chain serves would tell them the NAME is wrong,
 # when what is old is the engine.
-serves_traffic=$(grep -c "read, scan, traffic, state_rm\." "$PIPELINE")
-check "the unknown-action message names traffic and state_rm among what is served" "1" "$serves_traffic"
+serves_traffic=$(grep -c "read, scan, scan_cluster, compare_chart, traffic, state_rm\." "$PIPELINE")
+check "the unknown-action message names scan_cluster, compare_chart, traffic and state_rm among what is served" "1" "$serves_traffic"
 
 # --------------------------------------------- the dependency lock retry
 # A readonly init refuses two different changes, and only one of them was
@@ -160,8 +189,13 @@ check "the unknown-action message names traffic and state_rm among what is serve
 # Measured on the runner on 2026-09-05: init installed BOTH providers and then
 # died refusing to record the new one, so nothing was wrong with the
 # configuration -- only with what the engine was willing to write down.
-lock_retry=$(grep -c 'Provider dependency changes detected" \./\.struct8-live\.log' "$PIPELINE")
+#
+# The text lives in PROVIDER_SET_CHANGED, which the init of the move to
+# another state reads too.
+lock_retry=$(grep -c '^PROVIDER_SET_CHANGED=".*Provider dependency changes detected"$' "$PIPELINE")
 check "the lock retry recognises a provider being ADDED, not only re-versioned" "1" "$lock_retry"
+lock_retry_init=$(grep -c 'grep -qE "\$PROVIDER_SET_CHANGED" \./\.struct8-live\.log' "$PIPELINE")
+check "the init of the stage reads that text in its own log" "1" "$lock_retry_init"
 
 # The other half, and the reason this is a list of phrases instead of a
 # catch-all: a package whose checksum does not match what the lock recorded has

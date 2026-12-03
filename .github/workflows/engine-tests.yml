@@ -7,8 +7,11 @@
 # `.github/actions/engine-run` (the engine on a runner the customer's repository
 # names) from drifting away from `engine.yml`.
 #
-# They need no AWS, no Terraform and no secret: node and bash, which GitHub's
-# hosted image ships. Read-only token, and nothing here is called by customers.
+# They need no AWS and no secret: node and bash, which GitHub's hosted image
+# ships, and Terraform 1.5.7 -- the engine's version, pinned the same way as in
+# engine.yml -- for the one test that proves what Terraform itself does with
+# two state files (state-move.test.sh). Read-only token, and nothing here is
+# called by customers.
 name: Engine tests
 
 on:
@@ -27,14 +30,29 @@ jobs:
       - name: The engine action has the steps of engine.yml
         run: node scripts/engine-run-parity.test.mjs
 
+      - name: Only the named secret slots reach the pipeline
+        run: node scripts/secret-slots.test.mjs
+
       - name: Account scan
         run: node scripts/scan-account.test.mjs
+
+      - name: Kubernetes cluster scan
+        run: node scripts/scan-cluster.test.mjs
+
+      - name: Kubernetes chart comparison
+        run: node scripts/compare-chart.test.mjs
+
+      - name: Helm release values kept out of a read
+        run: node scripts/redact-release-values.test.mjs
 
       - name: Lambda source completion
         run: node scripts/complete-lambda-source.test.mjs
 
       - name: R2 credential
         run: bash scripts/auth/r2.test.sh
+
+      - name: Stripe credential
+        run: bash scripts/auth/stripe.test.sh
 
       - name: Generated configuration sanitizer
         run: node scripts/sanitize-generated-config.test.mjs
@@ -54,5 +72,38 @@ jobs:
       - name: Providers left in the state, and removing from the state
         run: bash scripts/state-rm.test.sh
 
+      - name: What the move between two states reads and writes
+        run: node scripts/state-move.test.mjs
+
+      - name: Terraform 1.5.7, the engine's version
+        uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3.1.2
+        with:
+          terraform_version: "1.5.7"
+          terraform_wrapper: false
+
+      - name: Moving resources between two states, with the real Terraform
+        run: bash scripts/state-move.test.sh
+
+      - name: The provider configurations each state reports
+        run: bash scripts/state-providers.test.sh
+
       - name: Writing the blue/green split to a CloudFront KeyValueStore
         run: bash scripts/traffic-store.test.sh
+
+      - name: Sign-in by credential entries
+        run: node scripts/credentials/credentials.test.mjs
+
+      - name: Sign-in by credential entries, in the pipeline's shell
+        run: bash scripts/credentials/sign-in.test.sh
+
+      - name: Which apply errors are transient
+        run: node scripts/apply-retry.test.mjs
+
+      - name: The apply runs once more after a transient error
+        run: bash scripts/apply-retry.test.sh
+
+      - name: Which removed blocks run the command they left in the state
+        run: node scripts/removed-resource-commands.test.mjs
+
+      - name: A removed block runs its command during the apply
+        run: bash scripts/removed-resource-commands.test.sh

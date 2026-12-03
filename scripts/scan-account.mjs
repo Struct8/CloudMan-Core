@@ -339,6 +339,22 @@ let unread = 0;
 let detailAsked = 0;
 
 /**
+ * Every string value at any depth of `value`, 8 characters or longer, added to
+ * `names`. Values, not a search through the text: they are matched whole
+ * against what the sweep found, because a substring hit would tie together
+ * resources that merely share a prefix.
+ */
+const addNamesIn = (value, names) => {
+	if (typeof value === 'string') {
+		if (value.length >= 8) names.add(value);
+	} else if (Array.isArray(value)) {
+		for (const item of value) addNamesIn(item, names);
+	} else if (value && typeof value === 'object') {
+		for (const item of Object.values(value)) addNamesIn(item, names);
+	}
+};
+
+/**
  * Reads one candidate and records what its configuration names.
  *
  * RATE LIMITING IS THE COMMON FAILURE HERE, not a resource that cannot be read.
@@ -385,17 +401,8 @@ const readOne = async (row, onThrottle) => {
 	// substring hit would tie together resources that merely share a prefix.
 	let parsed = null;
 	try {
-		const walk = (value) => {
-			if (typeof value === 'string') {
-				if (value.length >= 8) names.add(value);
-			} else if (Array.isArray(value)) {
-				value.forEach(walk);
-			} else if (value && typeof value === 'object') {
-				Object.values(value).forEach(walk);
-			}
-		};
 		parsed = JSON.parse(properties);
-		walk(parsed);
+		addNamesIn(parsed, names);
 	} catch {
 		// Properties that will not parse still gave up their ARNs above.
 	}
@@ -413,8 +420,8 @@ const readOne = async (row, onThrottle) => {
 	// `KeyName`, which names its key pair, out of it.
 	//
 	// `aws:autoscaling:groupName` is the tag AWS stamps on what an auto scaling
-	// group launched, and it is visible here and here only. Marked the way the
-	// NAT gateway's address is (`ownedBy`), so Struct8 drops the row knowingly:
+	// group launched, and it is visible here and here only. Marked `ownedBy`, so
+	// Struct8 drops the row knowingly:
 	// adopting the instance would hand Terraform a resource the group replaces
 	// at will. Measured 2026-09-10 on 952133486861/us-west-2, three instances of
 	// `web-server-asg` offered as resources of their own.
@@ -527,6 +534,17 @@ const readOne = async (row, onThrottle) => {
 		// THIS ONE COSTS A CALL, unlike the two blocks above, which read an answer
 		// already parsed. It is one call per launch template -- a type an account
 		// has few of -- and there is no other way to see the data.
+		//
+		// THE WHOLE DATA, NOT ONLY THE PROFILE. The template names its security
+		// groups, its network interfaces' groups, its key pair and the KMS key of
+		// its volumes in the same `LaunchTemplateData`, and each of them is kept in
+		// an import by what names it, exactly like the profile. So the data goes
+		// through the same harvest as the Cloud Control answer above. Lab k8simp18
+		// (2026-11-19) lost the security group of a node group's nodes this way: the
+		// person's template named it, the answer above did not carry the name, and
+		// the only other row naming it was an instance the node group owns -- so the
+		// group was dropped as owned by the node group, and the compile wrote the
+		// wrong groups into the template.
 		if (row.cfnType === 'AWS::EC2::LaunchTemplate') {
 			const templateId = parsed.LaunchTemplateId ?? row.importId;
 			const versions = await awsAsync('ec2', 'describe-launch-template-versions', [
@@ -537,10 +555,12 @@ const readOne = async (row, onThrottle) => {
 				'$Latest'
 			]);
 			for (const version of versions?.LaunchTemplateVersions ?? []) {
+				addNamesIn(version?.LaunchTemplateData, names);
 				const profile = version?.LaunchTemplateData?.IamInstanceProfile;
-				// Either spelling. The template may name the profile by ARN or by
-				// name, and the matching downstream accepts both: a row is keyed by
-				// its `importId` AND by the ARN the listing carried.
+				// Either spelling, and the name at any length -- the harvest above
+				// skips strings under 8 characters. The template may name the profile
+				// by ARN or by name, and the matching downstream accepts both: a row
+				// is keyed by its `importId` AND by the ARN the listing carried.
 				for (const value of [profile?.Arn, profile?.Name]) {
 					if (typeof value === 'string' && value.trim()) names.add(value.trim());
 				}
@@ -1182,18 +1202,50 @@ for (const igw of aws('ec2', 'describe-internet-gateways', igwFilter)?.InternetG
 	});
 }
 
+// THE ADDRESS A NAT GATEWAY HOLDS IS A ROW OF ITS OWN, not one the NAT owns.
+// Struct8's NAT gateway takes `allocation_id` from a drawn Elastic IP wired to
+// it, and the compile refuses a zonal public NAT without one
+// (`nat_zonal_without_eip`). This used to mark the address `ownedBy` the NAT, on
+// the belief that the compile wrote it back as `eip_<nat>`; it has not done that
+// since 2026-09-19, so the import drew the NAT without its address and the
+// compile refused it. Measured on 952133486861/us-west-2, 2026-11-08
+// (eks-import-lab).
+//
+// ITS TAGS COME FROM `describe-addresses`, one call for the addresses of every
+// NAT in the region: `NatGatewayAddresses` carries none, and without them the
+// address was named after its allocation id while the account had `Name` on it.
+// A refused call costs only the tags: the rows are pushed either way.
+//
+// IT CARRIES THE NAT'S `vpcId`, like every other row these listings push. The EC2
+// answer gives an Elastic IP no VPC of its own, and nothing else in the inventory
+// ties the address to the network: Cloud Control identifies it as
+// `<public ip>|<allocation id>` while the NAT names the allocation id, so the
+// reference graph never meets it. A sweep scoped to a VPC keeps the rows placed in
+// it and what they name (Struct8's `rowsInVpcScope`), so the address fell outside,
+// the NAT compiled without one, and the Elastic IP drawn by hand in its place made
+// the plan create a new address and replace the NAT. Measured on
+// 952133486861/us-west-2, 2026-11-19 (k8simp18).
 const natFilter = vpcIds.length ? ['--filter', `Name=vpc-id,Values=${vpcIds.join(',')}`] : [];
+const natAddresses = [];
 for (const nat of aws('ec2', 'describe-nat-gateways', natFilter)?.NatGateways ?? []) {
 	push(`arn:aws:ec2:${region}:${nat.OwnerId ?? ''}:natgateway/${nat.NatGatewayId}`, {
 		tags: tagsOf(nat.Tags),
 		vpcId: nat.VpcId
 	});
-	// The address the gateway holds. Struct8 drops it -- the compile writes it
-	// back as `eip_<nat>` -- but it is reported so the drop is visible.
 	for (const address of nat.NatGatewayAddresses ?? []) {
-		if (!address.AllocationId) continue;
-		push(`arn:aws:ec2:${region}:${nat.OwnerId ?? ''}:elastic-ip/${address.AllocationId}`, {
-			ownedBy: nat.NatGatewayId
+		if (address.AllocationId) {
+			natAddresses.push({ owner: nat.OwnerId ?? '', allocationId: address.AllocationId, vpcId: nat.VpcId });
+		}
+	}
+}
+if (natAddresses.length) {
+	const allocationIds = [...new Set(natAddresses.map((a) => a.allocationId))];
+	const described = aws('ec2', 'describe-addresses', ['--allocation-ids', ...allocationIds])?.Addresses ?? [];
+	const tagsByAllocation = new Map(described.map((a) => [a.AllocationId, tagsOf(a.Tags)]));
+	for (const { owner, allocationId, vpcId } of natAddresses) {
+		push(`arn:aws:ec2:${region}:${owner}:elastic-ip/${allocationId}`, {
+			tags: tagsByAllocation.get(allocationId) ?? {},
+			vpcId
 		});
 	}
 }
@@ -1297,7 +1349,7 @@ for (const group of aws('ec2', 'describe-security-groups', vpcFilter)?.SecurityG
 // destroy. Marking rather than dropping is the same division the rest of this file
 // keeps: the engine reports what the account holds, Struct8 decides what it
 // accepts, and `ownedBy` is the field it already reads to drop a row knowingly --
-// the NAT's address above arrives the same way.
+// an instance an Auto Scaling group launched arrives the same way.
 //
 // IT HAS TO BE MARKED HERE because nothing else can see it: Cloud Control's
 // `GetResource` for `AWS::Events::Rule` answers `EventBusName, EventPattern,

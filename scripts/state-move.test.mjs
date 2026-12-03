@@ -5,6 +5,8 @@
 //   node scripts/state-move.test.mjs
 
 import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -58,6 +60,11 @@ for (const [label, value] of [
 	['an address shaped like a flag', { path: 'x', moves: [{ from: '-state=/tmp/s', to: 'a.b' }] }],
 	['an address with a space', { path: 'x', moves: [{ from: 'a.b c', to: 'a.b' }] }],
 	['an address with a tab', { path: 'x', moves: [{ from: 'a.b', to: 'a.\tb' }] }],
+	// jq -c writes a NUL as `\u0000`, node reads it back, and bash drops it
+	// from what `$(...)` reads: `.\0./` would reach the engine as `../`.
+	['a folder that climbs out through NUL bytes', { path: '.\u0000./.\u0000./x', moves: [{ from: 'a.b', to: 'a.b' }] }],
+	['an address that is a flag after a NUL byte', { path: 'x', moves: [{ from: '\u0000-state=/tmp/s', to: 'a.b' }] }],
+	['an address with another control character', { path: 'x', moves: [{ from: 'a.b\u007f', to: 'a.b' }] }],
 	['the same source twice', { path: 'x', moves: [{ from: 'a.b', to: 'a.c' }, { from: 'a.b', to: 'a.d' }] }],
 	['two sources to one address', { path: 'x', moves: [{ from: 'a.b', to: 'a.c' }, { from: 'a.d', to: 'a.c' }] }],
 	['a list instead of an object', [{ from: 'a.b', to: 'a.b' }]]
@@ -79,7 +86,28 @@ r = run(['reserial', '12'], JSON.stringify(state));
 const back = JSON.parse(r.out);
 check('reserial changes the serial and nothing else', { ...state, serial: 12 }, back);
 check('reserial refuses a serial that is not positive', 1, run(['reserial', '0'], JSON.stringify(state)).status);
+
+// The file as Terraform writes it, with a number JSON.parse would round.
+const big = '{\n  "version": 4,\n  "terraform_version": "1.5.7",\n  "serial": 3,\n  "lineage": "l",\n  "outputs": {},\n  "resources": [\n    {\n      "attributes": {\n        "serial": 3,\n        "size": 12345678901234567890\n      }\n    }\n  ]\n}\n';
+r = run(['reserial', '4'], big);
+check('reserial writes everything else byte for byte, numbers above 2^53 included',
+	[0, big.replace('"serial": 3,\n  "lineage"', '"serial": 4,\n  "lineage"')], [r.status, r.out]);
+const nestedFirst = '{"resources":[{"attributes":{"serial":3}}],"version":4,"serial":3,"lineage":"l"}';
+r = run(['reserial', '4'], nestedFirst);
+check('reserial refuses a state whose first "serial" is not its own', [1, ''], [r.status, r.out]);
 check('reserial refuses an empty state', 1, run(['reserial', '5'], '').status);
+
+// ---------------------------------------------------------------- same
+const sentFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'state-move-')), 'sent.tfstate');
+fs.writeFileSync(sentFile, JSON.stringify({ ...state, serial: 4 }));
+check('same: the state the push wrote, one serial later, is what was sent', 0,
+	run(['same', sentFile], JSON.stringify({ ...state, serial: 5 })).status);
+check('same: the state read before the push is not', 1,
+	run(['same', sentFile], JSON.stringify({ ...state, resources: [] })).status);
+check('same: another lineage is not', 1,
+	run(['same', sentFile], JSON.stringify({ ...state, serial: 5, lineage: 'other' })).status);
+check('same: a state never written is not', 1, run(['same', sentFile], '').status);
+fs.rmSync(path.dirname(sentFile), { recursive: true, force: true });
 
 // ---------------------------------------------------------------- pairs and lines
 check('pairs', [{ from: 'a.b', to: 'a.c' }, { from: 'x.y["k"]', to: 'x.y["k"]' }],

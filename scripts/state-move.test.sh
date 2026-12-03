@@ -61,25 +61,40 @@ mkdir -p "$work/bin"
 export TF_IN_AUTOMATION=1 CHECKPOINT_DISABLE=1
 
 # ------------------------------------------------------------ the functions
-LIFTED="remove_from_state move_to_state _move_lines _open_state_for_move _put_source_back _move_to_state_steps _refuse_state_rm state_object_version"
+LIFTED="remove_from_state move_to_state _move_lines _pull_head _set_moved_serial _open_state_for_move _put_source_back _move_to_state_steps _refuse_state_rm state_object_version"
 for fn in $LIFTED; do
   awk "/^${fn}\\(\\) \\{/{f=1} f{print} f && /^\\}/{exit}" "$PIPELINE" | tr -d '\r' >> "$work/fns.sh"
 done
 for fn in $LIFTED; do
   check "$fn is defined in pipeline.sh" "1" "$(grep -c "^${fn}() {" "$work/fns.sh")"
 done
+grep '^PROVIDER_SET_CHANGED=' "$PIPELINE" | tr -d '\r' >> "$work/fns.sh"
+check "PROVIDER_SET_CHANGED is defined in pipeline.sh" "1" "$(grep -c '^PROVIDER_SET_CHANGED="' "$work/fns.sh")"
 check "the functions find state-move.mjs where pipeline.sh points" "1" \
   "$(grep -c '^STATE_MOVE="\$ENGINE_PATH/scripts/state-move.mjs"$' <(tr -d '\r' < "$PIPELINE"))"
 
 # ------------------------------------------------------------ terraform
-# The real binary, with every call logged, and two ways to make the world
-# misbehave: TOUCH_DEST writes the destination state right after the move on
-# the files (another run getting in between), and FAIL_PUSH_IN fails the push
-# made from the folder it names.
+# The real binary, with every call logged, and ways to make the world
+# misbehave:
+#   TOUCH_DEST         writes the destination state right after the move on
+#                      the files (another run getting in between);
+#   FAIL_PUSH_IN       fails the push made from the folder it names, without
+#                      writing;
+#   TOUCH_SRC_ON_FAIL  with FAIL_PUSH_IN, first writes the source state (another
+#                      run writing between the two pushes);
+#   LAND_THEN_FAIL_IN  writes the push made from the folder it names, then
+#                      fails, as the S3 backend does when the object is written
+#                      and the digest is not.
 cat > "$work/bin/terraform" <<SH
 #!/usr/bin/env bash
 echo "\$(basename "\$PWD"): \$*" >> "\$FAKE_TF_LOG"
+if [ "\$1 \$2" == "state push" ]; then
+  echo "\$(basename "\$PWD") \$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).serial)' "\${@: -1}")" >> "\$FAKE_TF_LOG.serials"
+fi
 if [ "\$1 \$2" == "state push" ] && [ -n "\${FAIL_PUSH_IN:-}" ] && [ "\$PWD" == "\$FAIL_PUSH_IN" ]; then
+  if [ -n "\${TOUCH_SRC_ON_FAIL:-}" ]; then
+    ( cd "\$TOUCH_SRC_ON_FAIL" && "$TF" state rm terraform_data.z >/dev/null 2>&1 )
+  fi
   echo "Error: Failed to persist state: AccessDenied (simulated)"
   exit 1
 fi
@@ -87,6 +102,10 @@ status=0
 "$TF" "\$@" || status=\$?
 if [ "\$1 \$2" == "state mv" ] && [ -n "\${TOUCH_DEST:-}" ]; then
   ( cd "\$TOUCH_DEST" && "$TF" state rm terraform_data.y >/dev/null 2>&1 )
+fi
+if [ "\$1 \$2" == "state push" ] && [ \$status -eq 0 ] && [ -n "\${LAND_THEN_FAIL_IN:-}" ] && [ "\$PWD" == "\$LAND_THEN_FAIL_IN" ]; then
+  echo "Error: failed to write the state digest (simulated, after the state was written)"
+  exit 1
 fi
 exit \$status
 SH
@@ -129,7 +148,7 @@ holds() {
 # Runs the removal with a move, from the source's folder, as run_terraform_process does.
 move() {
   local repo="$1" requested="$2" spec="$3"
-  : > "$FAKE_TF_LOG"
+  : > "$FAKE_TF_LOG"; : > "$FAKE_TF_LOG.serials"
   (
     set -eo pipefail
     cd "$repo/src"
@@ -230,6 +249,27 @@ r=$(move "$repo" "" "$(spec dst terraform_data.never terraform_data.never)")
 check "nothing to move: the run succeeds and writes no state" "yes/0" \
   "$(contains 'STATUS=0' "$r")/$(grep -c 'state push' "$FAKE_TF_LOG")"
 
+# Each `state mv` adds one to the serial of both files; pushed at k above, a
+# write by another run in between, below k, would be overwritten. Two moves
+# must reach the backends at the serial one move reaches them with.
+serial_steps() {
+  # serial_steps <repo> -> how much each state's serial grew: `<src>/<dst>`
+  echo "$(( $(holds "$1/states/src.tfstate" | cut -d: -f1) - $2 ))/$(( $(holds "$1/states/dst.tfstate" | cut -d: -f1) - $3 ))"
+}
+repo=$(new_repo "x keep" "y")
+s=$(holds "$repo/states/src.tfstate" | cut -d: -f1); d=$(holds "$repo/states/dst.tfstate" | cut -d: -f1)
+move "$repo" "" "$(spec dst terraform_data.x terraform_data.x)" > /dev/null
+one=$(serial_steps "$repo" "$s" "$d")
+repo=$(new_repo "x z keep" "y")
+s=$(holds "$repo/states/src.tfstate" | cut -d: -f1); d=$(holds "$repo/states/dst.tfstate" | cut -d: -f1)
+r=$(move "$repo" "" "$(spec dst terraform_data.x terraform_data.x terraform_data.z terraform_data.z)")
+check "two moves reach the backends at the serial one move does" "yes/$one" \
+  "$(contains 'STATUS=0' "$r")/$(serial_steps "$repo" "$s" "$d")"
+check "and the file each push sends is one serial above the state read" "src $((s + 1)),dst $((d + 1))" \
+  "$(paste -sd, - < "$FAKE_TF_LOG.serials")"
+check "and both moved" "keep / x,y,z" \
+  "$(holds "$repo/states/src.tfstate" | cut -d: -f2 | sed 's/terraform_data\.//g') / $(holds "$repo/states/dst.tfstate" | cut -d: -f2 | sed 's/terraform_data\.//g')"
+
 # ================================================================ refusals
 repo=$(new_repo "x y" "y")
 before_src=$(holds "$repo/states/src.tfstate"); before_dst=$(holds "$repo/states/dst.tfstate")
@@ -257,6 +297,31 @@ r=$(move "$repo" "" "$(spec dst -state=/tmp/x terraform_data.x)")
 check "an address shaped like a flag is refused before Terraform sees it" "yes/0" \
   "$(contains 'PUBLISHED_FAILURE stage=request' "$r")/$(grep -c 'state' "$FAKE_TF_LOG")"
 
+# jq -c writes a NUL as `\u0000`; bash would drop it and read `../../outside`.
+r=$(move "$repo" "" '{"path":".\u0000./.\u0000./outside","moves":[{"from":"terraform_data.x","to":"terraform_data.x"}]}')
+check "a destination that climbs out through NUL bytes is refused" "yes/0" \
+  "$(contains 'PUBLISHED_FAILURE stage=request' "$r")/$(grep -c 'state' "$FAKE_TF_LOG")"
+
+mkdir -p "$work/outside"
+printf 'terraform {\n  backend "local" { path = "%s/outside.tfstate" }\n}\n' "$work" > "$work/outside/main.tf"
+ln -s "$work/outside" "$repo/link" 2>/dev/null
+if [ -L "$repo/link" ]; then
+  r=$(move "$repo" "" "$(spec link terraform_data.x terraform_data.x)")
+  check "a folder of the repository that leads outside it is refused" "yes/yes/0" \
+    "$(contains 'PUBLISHED_FAILURE stage=request' "$r")/$(contains 'leads outside the repository' "$r")/$(grep -c 'state' "$FAKE_TF_LOG")"
+else
+  echo "SKIP - this machine makes no symbolic links, so a folder leading outside cannot be built"
+fi
+
+if command -v jq >/dev/null 2>&1; then
+  printf '{"pipeline_stages":[{"states":[{"path":"src"}]},{"states":[{"path":"dst"}]}]}' > "$work/manifest.json"
+  r=$(MANIFEST_PATH="$work/manifest.json" move "$repo" "" "$(spec dst terraform_data.x terraform_data.x)")
+  check "a destination that is another state of the same run is refused" "yes/yes/0" \
+    "$(contains 'PUBLISHED_FAILURE stage=request' "$r")/$(contains 'another state of this run' "$r")/$(grep -c 'state' "$FAKE_TF_LOG")"
+else
+  echo "SKIP - the run's manifest is read with jq, which this machine does not have"
+fi
+
 r=$(move "$repo" "terraform_data.x" "$(spec dst terraform_data.x terraform_data.x)")
 check "a move that also names addresses to remove is refused" "yes/0" \
   "$(contains 'a move to another state also names resources to remove' "$r")/$(grep -c 'state' "$FAKE_TF_LOG")"
@@ -280,6 +345,31 @@ check "the failure says so, with Terraform's reason" "yes/yes" \
   "$(contains 'The resources went back to the state of src. Nothing moved.' "$r")/$(contains 'AccessDenied (simulated)' "$r")"
 check "the destination is untouched" "$before_dst" "$(holds "$repo/states/dst.tfstate")"
 check "the source's plan is clean again, with its code unchanged" "yes" "$(plan_is_clean "$repo/src")"
+
+# The destination's push wrote the state and then failed: putting the source
+# back would leave the resource in both states.
+repo=$(new_repo "x keep" "y")
+r=$(LAND_THEN_FAIL_IN="$repo/dst" move "$repo" "" "$(spec dst terraform_data.x terraform_data.x)")
+check "a destination push that failed after writing counts as written" "yes/yes" \
+  "$(contains 'STATUS=0' "$r")/$(contains "holds what it sent: the move went through" "$r")"
+check "and the resource is in the destination only" "keep / x,y" \
+  "$(holds "$repo/states/src.tfstate" | cut -d: -f2 | sed 's/terraform_data\.//g') / $(holds "$repo/states/dst.tfstate" | cut -d: -f2 | sed 's/terraform_data\.//g')"
+
+repo=$(new_repo "x keep" "y")
+r=$(LAND_THEN_FAIL_IN="$repo/src" move "$repo" "" "$(spec dst terraform_data.x terraform_data.x)")
+check "a source push that failed after writing goes on to the destination" "yes/keep / x,y" \
+  "$(contains 'STATUS=0' "$r")/$(holds "$repo/states/src.tfstate" | cut -d: -f2 | sed 's/terraform_data\.//g') / $(holds "$repo/states/dst.tfstate" | cut -d: -f2 | sed 's/terraform_data\.//g')"
+
+# Another run writes the source between the two pushes: the source is not put
+# back over it.
+repo=$(new_repo "x z" "y")
+before_dst=$(holds "$repo/states/dst.tfstate")
+r=$(FAIL_PUSH_IN="$repo/dst" TOUCH_SRC_ON_FAIL="$repo/src" move "$repo" "" "$(spec dst terraform_data.x terraform_data.x)")
+check "the source written by another run after the move is not written over" "yes/yes/" \
+  "$(contains 'STATUS=1' "$r")/$(contains 'changed after the move wrote it' "$r")/$(holds "$repo/states/src.tfstate" | cut -d: -f2)"
+check "the failure names the resource left in no state" "yes/yes" \
+  "$(contains 'could not get its resources back' "$r")/$(contains '  - terraform_data.x' "$r")"
+check "and the destination is untouched" "$before_dst" "$(holds "$repo/states/dst.tfstate")"
 
 echo ""
 if [ $failures -eq 0 ]; then

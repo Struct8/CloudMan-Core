@@ -175,8 +175,13 @@ check "the unknown-action message names scan_cluster, compare_chart, traffic and
 # Measured on the runner on 2026-09-05: init installed BOTH providers and then
 # died refusing to record the new one, so nothing was wrong with the
 # configuration -- only with what the engine was willing to write down.
-lock_retry=$(grep -c 'Provider dependency changes detected" \./\.struct8-live\.log' "$PIPELINE")
+#
+# The text lives in PROVIDER_SET_CHANGED, which the init of the move to
+# another state reads too.
+lock_retry=$(grep -c '^PROVIDER_SET_CHANGED=".*Provider dependency changes detected"$' "$PIPELINE")
 check "the lock retry recognises a provider being ADDED, not only re-versioned" "1" "$lock_retry"
+lock_retry_init=$(grep -c 'grep -qE "\$PROVIDER_SET_CHANGED" \./\.struct8-live\.log' "$PIPELINE")
+check "the init of the stage reads that text in its own log" "1" "$lock_retry_init"
 
 # The other half, and the reason this is a list of phrases instead of a
 # catch-all: a package whose checksum does not match what the lock recorded has

@@ -777,6 +777,11 @@ _publish_destroy_result() {
 STATE_ENTRIES="$ENGINE_PATH/scripts/state-entries.mjs"
 STATE_MOVE="$ENGINE_PATH/scripts/state-move.mjs"
 
+# What a readonly init prints when the provider set or its versions changed in
+# the workspace, the only failures `init -upgrade` is run again for. A checksum
+# mismatch is not one of them: see DEPENDENCY LOCK in run_terraform_process.
+PROVIDER_SET_CHANGED="does not match configured version constraint|Inconsistent dependency lock file|required by this configuration but no version is selected|Provider dependency changes detected"
+
 # ==============================================================================
 # THE PROVIDER CONFIGURATIONS THE STATE STILL USES, FOR THE APP.
 #
@@ -1272,9 +1277,28 @@ remove_from_state() {
 #
 # WHAT GUARDS AGAINST A RUN IN BETWEEN. `terraform state push` refuses a state
 # whose serial is below the backend's, or the same serial with other content
-# (measured with 1.5.7, same day). And before the first push both states are
-# read again and compared with what was moved: a state written in between stops
-# the move with nothing written.
+# (measured with 1.5.7, same day). Each `state mv` adds one to the serial of
+# both files, so after k moves they stand k above their backends, and a write
+# in between at any serial up to k-1 above would be overwritten: both files
+# are pushed exactly one above the serial read, and any write in between makes
+# the push refuse. (The push checks the file's serial and writes the one after
+# it.) And before the first push both states are read again and
+# compared with what was moved: a state written in between stops the move with
+# nothing written.
+#
+# A PUSH THAT FAILS IS READ AGAIN. A push can report an error after the backend
+# took the file: the S3 backend writes the object, then the digest in DynamoDB.
+# Putting the source back after a destination push that went through would
+# leave the resources in both states, and the next apply of the one whose code
+# does not declare them would delete them in the cloud. So after a failed push
+# the engine reads that state again: what it sent (the same lineage, outputs
+# and resources; the serial cannot tell) means the push went through; the
+# state it read before means it did not; anything else, and the engine writes
+# nothing more and says where the resources are. The source is put back only
+# over what the move wrote, never over a write of another run.
+#
+# The destination must not be another state of the same run: the two would
+# run Terraform in the same folder at the same time.
 #
 # A `from` the source state does not hold is skipped, and the result names it:
 # the app sends every address the moved components have in the source's code,
@@ -1282,8 +1306,10 @@ remove_from_state() {
 # already holds stops the whole move.
 #
 # The state files stay on the runner for the length of the move, in a folder
-# only the runner's user reads, and are deleted when it ends. They hold
-# attribute values, secrets included, as the state in the bucket does.
+# only the runner's user reads, under RUNNER_TEMP, and are deleted when it ends.
+# GitHub empties RUNNER_TEMP at the start and end of every job, so a run
+# cancelled halfway does not leave them on a self-hosted runner either. They
+# hold attribute values, secrets included, as the state in the bucket does.
 #
 # Runs inside the source state's folder, after its init. `repo_root` is the
 # folder the state paths of the manifest start from.
@@ -1291,6 +1317,7 @@ remove_from_state() {
 move_to_state() {
     local path="$1" requested="$2" label="$3" move_json="$4" repo_root="$5"
     local spec="" dest="" dest_dir="" line="" from="" to="" status=0 work=""
+    local root_real="" dest_real="" other=""
     local requests=() froms=() tos=()
 
     if ! spec=$(node "$STATE_MOVE" spec "$move_json" 2>&1); then
@@ -1319,6 +1346,35 @@ move_to_state() {
     fi
 
     dest_dir="${repo_root%/}/${dest}"
+    # Inside the repository once every symlink is followed: state-move.mjs
+    # refuses `..` and absolute paths in the text, and this refuses a folder
+    # of the repository that leads out of it.
+    if [ -n "$repo_root" ] && [ -d "$dest_dir" ]; then
+        root_real=$(cd "$repo_root" && pwd -P)
+        dest_real=$(cd "$dest_dir" && pwd -P)
+        case "$dest_real/" in
+            "$root_real"/*) ;;
+            *)
+                _refuse_state_rm "$path" request \
+                    "Error: the destination of the move is outside the repository" \
+                    "" \
+                    "The folder ${dest} leads outside the repository of the states. Nothing changed."
+                return 1
+                ;;
+        esac
+        while IFS= read -r other; do
+            if [ -n "$other" ] && [ -d "${repo_root%/}/${other}" ] \
+                && [ "$(cd "${repo_root%/}/${other}" && pwd -P)" == "$dest_real" ] \
+                && [ "$dest_real" != "$(pwd -P)" ]; then
+                _refuse_state_rm "$path" request \
+                    "Error: the destination of the move is another state of this run" \
+                    "" \
+                    "This run also runs the state of ${dest}, and the two would use its folder at the same time." \
+                    "Move the resources in a run of their own. Nothing changed."
+                return 1
+            fi
+        done <<< "$(jq -r '.pipeline_stages[]?.states[]?.path // empty' "${MANIFEST_PATH:-/dev/null}" 2>/dev/null || true)"
+    fi
     if [ -z "$repo_root" ] || [ ! -d "$dest_dir" ] || [ -z "$(cd "$dest_dir" && remote_backend_names)" ]; then
         _refuse_state_rm "$path" destination \
             "Error: the engine cannot open the destination state ${dest}" \
@@ -1336,7 +1392,7 @@ move_to_state() {
         return 1
     fi
 
-    if ! work=$(mktemp -d); then
+    if ! work=$(mktemp -d "${RUNNER_TEMP:-/tmp}/struct8-move.XXXXXX"); then
         _refuse_state_rm "$path" read \
             "Error: the engine could not make a working folder for the move" \
             "" \
@@ -1356,6 +1412,29 @@ _move_lines() {
     for item in "$@"; do printf '%s\n' "$item"; done
 }
 
+# Reads the state of the folder it runs in into `file`, and prints its head
+# (`<serial> <lineage>`, or `empty`), or `unreadable`.
+_pull_head() {
+    local file="$1"
+
+    if terraform state pull > "$file" 2>/dev/null && node "$STATE_MOVE" head < "$file" 2>/dev/null; then
+        return 0
+    fi
+    echo "unreadable"
+}
+
+# Gives the state file `file` the serial one above the one in `head`
+# (`<serial> <lineage>`, as `state-move.mjs head` prints it), with nothing
+# else in it changed.
+_set_moved_serial() {
+    local file="$1" head="$2" serial=""
+
+    serial=${head%% *}
+    case "$serial" in ''|*[!0-9]*) return 1 ;; esac
+    node "$STATE_MOVE" reserial "$((serial + 1))" < "$file" > "$file.serial" || { rm -f "$file.serial"; return 1; }
+    mv -f "$file.serial" "$file"
+}
+
 # Inits the state of the folder it runs in, from its own backend block, and
 # writes what the state holds to `out`. Runs in a subshell, inside the
 # destination's folder: BACKEND_INIT_ARGS and the folder change stay there.
@@ -1370,8 +1449,10 @@ _open_state_for_move() {
 
     if [ -f .terraform.lock.hcl ]; then
         lock_copy=$(mktemp) && cp .terraform.lock.hcl "$lock_copy"
-        terraform init -reconfigure -input=false -lockfile=readonly "${BACKEND_INIT_ARGS[@]}" || status=$?
-        if [ $status -ne 0 ]; then
+        terraform init -reconfigure -input=false -lockfile=readonly "${BACKEND_INIT_ARGS[@]}" \
+            > "$work/destination.init.log" 2>&1 || status=$?
+        cat "$work/destination.init.log"
+        if [ $status -ne 0 ] && grep -qE "$PROVIDER_SET_CHANGED" "$work/destination.init.log"; then
             status=0
             terraform init -reconfigure -input=false -upgrade "${BACKEND_INIT_ARGS[@]}" || status=$?
         fi
@@ -1386,12 +1467,20 @@ _open_state_for_move() {
 }
 
 # Puts the source state back as it was before the move, after its push went
-# through and the destination's did not. The serial has to be above the one in
-# the backend, or `terraform state push` refuses it. Runs in the source's folder.
+# through and the destination's did not. Only over the file the move wrote: a
+# state another run wrote since then is not the move's to replace, and the
+# resources stay in no state, which deletes nothing. The serial has to be above
+# the one in the backend, or `terraform state push` refuses it. Runs in the
+# source's folder.
 _put_source_back() {
     local current="" serial=""
 
-    current=$(terraform state pull 2>/dev/null | node "$STATE_MOVE" head 2>/dev/null) || return 1
+    current=$(_pull_head "$work/source.now.tfstate")
+    if [ "$current" == "unreadable" ] \
+        || ! node "$STATE_MOVE" same "$work/source.tfstate" < "$work/source.now.tfstate" 2>/dev/null; then
+        echo "The state of ${path} changed after the move wrote it, or could not be read; the engine does not write over it."
+        return 1
+    fi
     serial=${current%% *}
     case "$serial" in ''|*[!0-9]*) return 1 ;; esac
     node "$STATE_MOVE" reserial "$((serial + 1))" < "$work/source.before.tfstate" > "$work/source.back.tfstate" \
@@ -1507,6 +1596,17 @@ _move_to_state_steps() {
         fi
     done
 
+    # ---- One serial above what each backend held: see the header. A
+    # destination never written takes the serial `state mv` gave it.
+    if ! _set_moved_serial "$work/source.tfstate" "$head_source" \
+        || { [ "$head_dest" != "empty" ] && ! _set_moved_serial "$work/destination.tfstate" "$head_dest"; }; then
+        _refuse_state_rm "$path" move \
+            "Error: the engine could not set the serial of the moved states" \
+            "" \
+            "Nothing was written to either state."
+        return 1
+    fi
+
     # ---- Neither state may have changed since it was read.
     now=$(terraform state pull 2>/dev/null | node "$STATE_MOVE" head 2>/dev/null) || now="unreadable"
     dest_now=$( (cd "$dest_dir" && terraform state pull 2>/dev/null) | node "$STATE_MOVE" head 2>/dev/null) \
@@ -1527,36 +1627,64 @@ _move_to_state_steps() {
     echo "📤 ${label} Writing the state of ${path} without the resources moved:"
     printf '   - %s\n' "${moving_from[@]}"
     if ! run_tf_with_stale_lock_recovery terraform state push -lock=true -- "$work/source.tfstate"; then
-        printf '\n%s\n' "Nothing was written to either state." >> "$log"
-        publish_state_rm_failure "$path" push "$log"
-        return 1
+        # Read again: the push may have gone through before it failed.
+        now=$(_pull_head "$work/source.now.tfstate")
+        if [ "$now" == "$head_source" ]; then
+            printf '\n%s\n' "Nothing was written to either state." >> "$log"
+            publish_state_rm_failure "$path" push "$log"
+            return 1
+        fi
+        if [ "$now" == "unreadable" ] \
+            || ! node "$STATE_MOVE" same "$work/source.tfstate" < "$work/source.now.tfstate" 2>/dev/null; then
+            push_error=$(cat "$log" 2>/dev/null || true)
+            {
+                echo "Error: the state of ${path} could not be written, and the engine cannot tell whether it holds these resources"
+                printf '  - %s\n' "${moving_from[@]}"
+                echo "If it does not, they are in no state, which deletes nothing in the cloud. Version ${version_before:-unknown}"
+                echo "of the state object of ${path} holds them. Nothing was written to the state of ${dest}."
+                echo ""
+                printf '%s\n' "$push_error"
+            } > "$log"
+            cat "$log"
+            publish_state_rm_failure "$path" push "$log"
+            return 1
+        fi
+        echo "ℹ️  ${label} The push reported an error, and the state of ${path} holds what it sent: the move goes on."
     fi
 
     echo "📥 ${label} Writing the state of ${dest} with them."
     if ! ( cd "$dest_dir" && run_tf_with_stale_lock_recovery terraform state push -lock=true -- "$work/destination.tfstate" ); then
         push_error=$(cat "$dest_dir/.struct8-live.log" 2>/dev/null || true)
-        if _put_source_back; then
+        # Read again: a push that went through before it failed must not send
+        # the resources back, or they would be in both states.
+        dest_now=$(cd "$dest_dir" && _pull_head "$work/destination.now.tfstate")
+        if [ "$dest_now" != "unreadable" ] && [ "$dest_now" != "$head_dest" ] \
+            && node "$STATE_MOVE" same "$work/destination.tfstate" < "$work/destination.now.tfstate" 2>/dev/null; then
+            echo "ℹ️  ${label} The push reported an error, and the state of ${dest} holds what it sent: the move went through."
+        elif [ "$dest_now" == "$head_dest" ] && _put_source_back; then
             {
                 echo "Error: the state of ${dest} could not be written"
                 echo ""
-                printf '%s\n' "$push_error"
-                echo ""
                 echo "The resources went back to the state of ${path}. Nothing moved."
+                echo ""
+                printf '%s\n' "$push_error"
             } > "$log"
+            cat "$log"
+            publish_state_rm_failure "$path" push "$log"
+            return 1
         else
             {
                 echo "Error: the state of ${dest} could not be written, and ${path} could not get its resources back"
+                echo "These resources may be in no state now, which deletes nothing in the cloud:"
+                printf '  - %s\n' "${moving_from[@]}"
+                echo "Version ${version_before:-unknown} of the state object of ${path} holds them."
                 echo ""
                 printf '%s\n' "$push_error"
-                echo ""
-                echo "These resources are in no state now. Nothing deletes them in the cloud."
-                printf '  - %s\n' "${moving_from[@]}"
-                echo "Version ${version_before:-unknown} of the state object of ${path} still holds them."
             } > "$log"
+            cat "$log"
+            publish_state_rm_failure "$path" push "$log"
+            return 1
         fi
-        cat "$log"
-        publish_state_rm_failure "$path" push "$log"
-        return 1
     fi
 
     version_after=$(state_object_version)
@@ -2095,7 +2223,7 @@ run_terraform_process() {
             if [ -f .terraform.lock.hcl ]; then
                 _stream_cmd terraform init -reconfigure -input=false -lockfile=readonly \
                     "${BACKEND_INIT_ARGS[@]}" || INIT_STATUS=$?
-                if [ $INIT_STATUS -ne 0 ] && grep -qE "does not match configured version constraint|Inconsistent dependency lock file|required by this configuration but no version is selected|Provider dependency changes detected" ./.struct8-live.log; then
+                if [ $INIT_STATUS -ne 0 ] && grep -qE "$PROVIDER_SET_CHANGED" ./.struct8-live.log; then
                     echo -e "${YELLOW}🔏 ${label} Provider set changed in the workspace; recording a new dependency lock.${NC}"
                     INIT_STATUS=0
                     _stream_cmd terraform init -reconfigure -input=false -upgrade \

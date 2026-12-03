@@ -8,11 +8,18 @@
 //   head               Reads a state on stdin and prints `<serial> <lineage>`,
 //                      or `empty` for a state never written (`terraform state
 //                      pull` prints nothing for one).
-//   reserial <n>       Reads a state on stdin and prints it with serial <n>.
-//                      Used only to put the source state back when the
-//                      destination could not be written: `terraform state push`
-//                      refuses a state whose serial is not above the one in the
-//                      backend.
+//   reserial <n>       Reads a state on stdin and prints it with serial <n>, and
+//                      nothing else changed. Used to push each moved file one
+//                      serial above its backend, and to put the source state
+//                      back when the destination could not be written:
+//                      `terraform state push` refuses a state whose serial is
+//                      below the one in the backend.
+//   same <file>        Reads a state on stdin and exits 0 when it holds what
+//                      the state file <file> holds: the same lineage, outputs
+//                      and resources, whatever the serial. `terraform state
+//                      push` writes the serial after the file's, so the serial
+//                      cannot say whether a push went through; the content can.
+//                      Exits 1 otherwise.
 //   pairs              Reads `<from>\t<to>` lines on stdin and prints them as a
 //                      JSON array of { from, to }.
 //   lines              Reads lines on stdin and prints them as a JSON array of
@@ -35,10 +42,21 @@ function stdin() {
 	return fs.readFileSync(0, 'utf-8');
 }
 
+// Control characters, NUL included. Bash drops a NUL byte from what `$(...)`
+// reads, so a value checked here with one (`.\0./`) would reach the engine
+// without it (`../`), past every other check of this file.
+const CONTROL = /[\u0000-\u001f\u007f]/;
+
 // What `terraform state mv` takes as an address: no whitespace, no newline and
 // no tab, which would break the lines this script prints.
 function isAddress(value) {
-	return typeof value === 'string' && value !== '' && !/[\s]/.test(value) && !value.startsWith('-');
+	return (
+		typeof value === 'string' &&
+		value !== '' &&
+		!/[\s]/.test(value) &&
+		!CONTROL.test(value) &&
+		!value.startsWith('-')
+	);
 }
 
 // A folder of the GitOps repository, relative to its root: no absolute path,
@@ -46,7 +64,7 @@ function isAddress(value) {
 function isFolder(value) {
 	if (typeof value !== 'string' || value.trim() === '') return false;
 	if (value.startsWith('/') || value.includes('\\') || /^[A-Za-z]:/.test(value)) return false;
-	if (/[\n\r\t]/.test(value)) return false;
+	if (CONTROL.test(value)) return false;
 	return value.split('/').every((part) => part !== '..');
 }
 
@@ -105,12 +123,51 @@ function head(text) {
 	return `${Number.isInteger(state.serial) ? state.serial : 0} ${state.lineage}\n`;
 }
 
+// Only the serial changes, in the text itself: the rest of the state is written
+// back byte for byte. Parsing and printing the whole state would round every
+// number above 2^53 in its attributes, and the next plan would read that as a
+// change to make in the cloud.
+//
+// The first `"serial"` of the text is the state's own, as Terraform writes the
+// file (version, terraform_version, serial, lineage, then the rest). The result
+// is checked against that: parsed again, it must differ from the state read
+// only in the top-level serial, or nothing is printed.
 function reserial(text, serial) {
 	const n = Number(serial);
 	if (!Number.isInteger(n) || n < 1) fail('Error: reserial needs a positive serial.');
 	const state = readState(text);
 	if (!state) fail('Error: there is no state to put back.');
-	return JSON.stringify({ ...state, serial: n }, null, 2) + '\n';
+	const match = /"serial"\s*:\s*(\d+)/.exec(text);
+	if (!match || Number(match[1]) !== state.serial) {
+		fail('Error: the serial of the state was not found where Terraform writes it.');
+	}
+	const out = `${text.slice(0, match.index)}"serial": ${n}${text.slice(match.index + match[0].length)}`;
+	let back;
+	try {
+		back = JSON.parse(out);
+	} catch {
+		fail('Error: changing the serial did not leave a Terraform state.');
+	}
+	if (back.serial !== n || JSON.stringify({ ...back, serial: state.serial }) !== JSON.stringify(state)) {
+		fail('Error: changing the serial changed something else in the state.');
+	}
+	return out;
+}
+
+function same(text, file) {
+	const read = readState(text);
+	let sent;
+	try {
+		sent = readState(fs.readFileSync(file, 'utf-8'));
+	} catch {
+		return false;
+	}
+	if (!read || !sent) return false;
+	return (
+		read.lineage === sent.lineage &&
+		JSON.stringify(read.outputs ?? {}) === JSON.stringify(sent.outputs ?? {}) &&
+		JSON.stringify(read.resources ?? []) === JSON.stringify(sent.resources ?? [])
+	);
 }
 
 function pairs(text) {
@@ -137,6 +194,9 @@ switch (command) {
 	case 'reserial':
 		process.stdout.write(reserial(stdin(), args[0]));
 		break;
+	case 'same':
+		process.exit(args[0] && same(stdin(), args[0]) ? 0 : 1);
+		break;
 	case 'pairs':
 		process.stdout.write(pairs(stdin()));
 		break;
@@ -144,5 +204,5 @@ switch (command) {
 		process.stdout.write(lines(stdin()));
 		break;
 	default:
-		fail('state-move: usage: state-move.mjs spec <json> | head | reserial <n> | pairs | lines');
+		fail('state-move: usage: state-move.mjs spec <json> | head | reserial <n> | same <file> | pairs | lines');
 }

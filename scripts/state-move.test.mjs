@@ -116,6 +116,49 @@ check('pairs of nothing', [], JSON.parse(run(['pairs'], '').out));
 check('lines', ['a.b', 'c.d'], JSON.parse(run(['lines'], 'a.b\n\nc.d\n').out));
 check('an unknown command is refused', 1, run(['nope']).status);
 
+// ---------------------------------------------------------------- backend
+const odd = '/tmp/work "quoted"\\dir/source.check.tfstate';
+r = run(['backend', odd]);
+check('backend writes a local backend reading the file, whatever its path holds', [0, odd],
+	[r.status, JSON.parse(r.out).terraform.backend.local.path]);
+check('backend refuses a path with a control character', 1, run(['backend', '/tmp/a\nb']).status);
+check('backend refuses no path', 1, run(['backend']).status);
+
+// ---------------------------------------------------------------- verdict
+const planDir = fs.mkdtempSync(path.join(os.tmpdir(), 'state-move-plan-'));
+const planFile = (changes) => {
+	const file = path.join(planDir, `plan-${Math.random().toString(36).slice(2)}.json`);
+	fs.writeFileSync(file, JSON.stringify({ format_version: '1.2', resource_changes: changes }));
+	return file;
+};
+const rc = (address, actions, mode = 'managed') => ({ address, mode, change: { actions } });
+r = run(['verdict', planFile([
+	rc('aws_s3_bucket.logs', ['no-op']),
+	rc('data.aws_caller_identity.me', ['read'], 'data'),
+	rc('aws_iam_role.app', ['update']),
+	rc('aws_iam_policy.app', ['delete']),
+	rc('aws_sqs_queue.jobs', ['create']),
+	rc('aws_lambda_function.api', ['delete', 'create']),
+	rc('aws_instance.web["a"]', ['create', 'delete']),
+	rc('module.net.aws_vpc.main', ['update'])
+])]);
+check('verdict lists every change but no-op and reads, one per line', [0, [
+	'update\taws_iam_role.app',
+	'delete\taws_iam_policy.app',
+	'create\taws_sqs_queue.jobs',
+	'replace\taws_lambda_function.api',
+	'replace\taws_instance.web["a"]',
+	'update\tmodule.net.aws_vpc.main'
+]], [r.status, r.out.trim().split('\n')]);
+r = run(['verdict', planFile([rc('aws_s3_bucket.logs', ['no-op'])])]);
+check('verdict prints nothing for a plan with no change', [0, ''], [r.status, r.out]);
+r = run(['verdict', planFile([rc('aws_s3_bucket.logs', ['forget'])])]);
+check('an action it does not know is named, not dropped', [0, 'forget\taws_s3_bucket.logs\n'], [r.status, r.out]);
+check('verdict refuses a file that is not JSON', 1, run(['verdict', path.join(planDir, 'missing.json')]).status);
+r = run(['verdict', planFile([rc('aws_s3_bucket.a b', ['delete'])])]);
+check('verdict refuses an address it cannot print on one line', 1, r.status);
+fs.rmSync(planDir, { recursive: true, force: true });
+
 console.log('');
 if (failures === 0) {
 	console.log('ALL CASES PASSED');

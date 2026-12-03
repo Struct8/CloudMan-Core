@@ -24,6 +24,17 @@
 //                      JSON array of { from, to }.
 //   lines              Reads lines on stdin and prints them as a JSON array of
 //                      strings.
+//   backend <file>     Prints an override file, as JSON, that replaces the
+//                      backend of a copy of a state's folder with a local one
+//                      reading <file>: the plan of the check runs over the
+//                      moved state file and never opens the real backend.
+//   verdict <plan>     Reads the JSON of a plan (`terraform show -json`) and
+//                      prints one line per resource the plan changes:
+//                      `<change>	<address>`, the change being create, delete,
+//                      replace, update, or the actions joined with `+` for
+//                      any other. Data sources read and resources with no
+//                      change are left out. Prints nothing for a plan that
+//                      changes nothing.
 //
 // `head` and `reserial` read a whole state, attribute values included. Only
 // `reserial` prints them, and only into a file on the runner that pipeline.sh
@@ -184,6 +195,46 @@ function lines(text) {
 	return JSON.stringify(text.split('\n').filter((line) => line.trim() !== '')) + '\n';
 }
 
+// A JSON override file: Terraform reads `*_override.tf.json` after the other
+// files, and the `backend` block of an override replaces the one the code
+// declares. JSON, so that JSON.stringify writes the path, whatever it holds.
+function backend(file) {
+	if (typeof file !== 'string' || file === '' || CONTROL.test(file)) fail('Error: backend needs a file.');
+	return JSON.stringify({ terraform: { backend: { local: { path: file } } } }, null, 2) + '\n';
+}
+
+function changeOf(actions) {
+	const joined = (Array.isArray(actions) ? actions.map(String) : []).join('+');
+	if (joined === 'no-op' || joined === 'read' || joined === '') return null;
+	if (joined === 'create' || joined === 'delete' || joined === 'update') return joined;
+	if (joined === 'delete+create' || joined === 'create+delete') return 'replace';
+	return joined;
+}
+
+function verdict(file) {
+	let plan;
+	try {
+		plan = JSON.parse(fs.readFileSync(file, 'utf-8'));
+	} catch {
+		fail('Error: the plan of the check could not be read as JSON.');
+	}
+	if (!plan || typeof plan !== 'object' || !Array.isArray(plan.resource_changes ?? [])) {
+		fail('Error: the plan of the check holds no list of resource changes.');
+	}
+	const out = [];
+	for (const rc of plan.resource_changes ?? []) {
+		if (rc?.mode === 'data') continue;
+		const change = changeOf(rc?.change?.actions);
+		if (!change) continue;
+		const address = String(rc?.address ?? '');
+		if (address === '' || /\s/.test(address) || CONTROL.test(address)) {
+			fail('Error: the plan of the check names a resource with no usable address.');
+		}
+		out.push(`${change}\t${address}`);
+	}
+	return out.length ? out.join('\n') + '\n' : '';
+}
+
 switch (command) {
 	case 'spec':
 		process.stdout.write(spec(args[0]));
@@ -203,6 +254,12 @@ switch (command) {
 	case 'lines':
 		process.stdout.write(lines(stdin()));
 		break;
+	case 'backend':
+		process.stdout.write(backend(args[0]));
+		break;
+	case 'verdict':
+		process.stdout.write(verdict(args[0]));
+		break;
 	default:
-		fail('state-move: usage: state-move.mjs spec <json> | head | reserial <n> | same <file> | pairs | lines');
+		fail('state-move: usage: state-move.mjs spec <json> | head | reserial <n> | same <file> | pairs | lines | backend <file> | verdict <plan>');
 }

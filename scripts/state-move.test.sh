@@ -16,6 +16,11 @@
 # file is not built here (it needs jq): the arrays it is built from are printed
 # instead.
 #
+# THE CODE MOVES WITH THE RESOURCES, as the push that starts a move carries it:
+# `move` takes each moved resource out of the source's code and declares it in
+# the destination's before the engine runs, so the check (`_check_moved_states`)
+# plans what a real move plans. KEEP_CODE=1 leaves the code as it is.
+#
 # Without Terraform the whole file says SKIP: a skip is not a pass.
 #
 # Usage:
@@ -61,7 +66,7 @@ mkdir -p "$work/bin"
 export TF_IN_AUTOMATION=1 CHECKPOINT_DISABLE=1
 
 # ------------------------------------------------------------ the functions
-LIFTED="remove_from_state move_to_state _move_lines _pull_head _set_moved_serial _open_state_for_move _put_source_back _move_to_state_steps _refuse_state_rm state_object_version"
+LIFTED="is_state_move remove_from_state move_to_state _move_lines _pull_head _set_moved_serial _open_state_for_move _put_source_back _plan_moved_state _address_under _check_moved_states _move_to_state_steps _refuse_state_rm state_object_version"
 for fn in $LIFTED; do
   awk "/^${fn}\\(\\) \\{/{f=1} f{print} f && /^\\}/{exit}" "$PIPELINE" | tr -d '\r' >> "$work/fns.sh"
 done
@@ -145,10 +150,26 @@ holds() {
   node -e 'const s=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); console.log(s.serial+":"+s.resources.map(r=>r.type+"."+r.name).sort().join(","))' "$1"
 }
 
+# Takes each `terraform_data.<from>` of a spec out of the source's code and
+# declares it in the destination's as `<to>`, with the input it had: the code
+# the push of a move carries.
+move_code() {
+  local repo="$1" spec="$2" from="" to=""
+  while IFS=$'\t' read -r from to; do
+    [ -n "$from" ] || continue
+    from=${from#terraform_data.}
+    to=${to#terraform_data.}
+    sed -i "/\"terraform_data\" \"${from}\" /d" "$repo/src/main.tf"
+    grep -q "\"terraform_data\" \"${to}\" " "$repo/dst/main.tf" \
+      || echo "resource \"terraform_data\" \"${to}\" { input = \"${from}\" }" >> "$repo/dst/main.tf"
+  done <<< "$(node "$HERE/state-move.mjs" spec "$spec" 2>/dev/null | sed -n '2,$p')"
+}
+
 # Runs the removal with a move, from the source's folder, as run_terraform_process does.
 move() {
   local repo="$1" requested="$2" spec="$3"
   : > "$FAKE_TF_LOG"; : > "$FAKE_TF_LOG.serials"
+  if [ "${KEEP_CODE:-0}" != "1" ] && [ -d "$repo/dst" ]; then move_code "$repo" "$spec"; fi
   (
     set -eo pipefail
     cd "$repo/src"
@@ -173,6 +194,7 @@ move() {
       echo "MOVED ${moving_from[*]:-} -> ${moving_to[*]:-}"
       echo "SKIPPED ${skipped[*]:-}"
       echo "REMOVED $(cat "$work/removed.json")"
+      echo "UPDATES $(cat "$work/updates.json" 2>/dev/null)"
     }
     run_tf_with_stale_lock_recovery() {
       local status=0
@@ -217,14 +239,19 @@ check "the result names the move and nothing skipped" "yes/yes" \
 check "and what left the source, with its id" "yes" "$(contains '"address":"terraform_data.x"' "$r")"
 check "the source is written before the destination" "src/dst" \
   "$(grep -E ': state push' "$FAKE_TF_LOG" | sed -E 's/:.*//' | paste -sd/ -)"
-check "terraform saw only init and state commands, no plan, apply or refresh" "0" \
-  "$(grep -vcE ': (init|state (pull|push|mv))( |$)' "$FAKE_TF_LOG")"
+check "src and dst saw only init and state commands, no plan, apply or refresh" "0" \
+  "$(grep -v '^\.struct8-move-check\.' "$FAKE_TF_LOG" | grep -vcE ': (init|state (pull|push|mv))( |$)')"
+check "the check planned both states, each in a copy of its folder" "2/2" \
+  "$(grep -cE '^\.struct8-move-check\.[^:]*: plan ' "$FAKE_TF_LOG")/$(grep -cE '^\.struct8-move-check\.[^:]*: show -json ' "$FAKE_TF_LOG")"
+check "and nothing anywhere applied or refreshed a state" "0" "$(grep -cE ': (apply|refresh|import)( |$)' "$FAKE_TF_LOG")"
+check "the plans ran before the first write" "yes" \
+  "$(awk '/: plan /{p=NR} /: state push/ && !s{s=NR} END{print (p && s && p < s) ? "yes" : "no"}' "$FAKE_TF_LOG")"
+check "no copy of a folder is left in the repository" "" "$(ls -A "$repo" | grep '^\.struct8-move-check' | paste -sd, -)"
+check "and the result lists no change in place" "yes" "$(printf '%s' "$r" | grep -qx 'UPDATES \[\]' && echo yes || echo no)"
 check "the move runs on files, without a lock" "1" \
   "$(grep -c 'state mv -lock=false -state=../source.tfstate -state-out=../destination.tfstate -- terraform_data.x terraform_data.x' "$FAKE_TF_LOG")"
 check "no file of the move is left in the source's folder" "yes" "$(printf '%s' "$r" | grep -qx 'LEFT_IN_SRC=' && echo yes || echo no)"
 check "nor in the destination's" "main.tf" "$(ls -A "$repo/dst" | grep -vE '^\.terraform$' | paste -sd, -)"
-sed -i '/"x"/d' "$repo/src/main.tf"
-echo 'resource "terraform_data" "x" { input = "x" }' >> "$repo/dst/main.tf"
 check "with the code moved too, the plan of the source has no changes" "yes" "$(plan_is_clean "$repo/src")"
 check "and neither has the plan of the destination" "yes" "$(plan_is_clean "$repo/dst")"
 
@@ -333,6 +360,66 @@ check "a state written while the move is prepared stops it" "yes/yes" \
   "$(contains 'STATUS=1' "$r")/$(contains 'PUBLISHED_FAILURE stage=push' "$r")"
 check "with nothing pushed" "0/$before_src" "$(grep -c 'state push' "$FAKE_TF_LOG")/$(holds "$repo/states/src.tfstate")"
 
+# ================================================================ the check
+# Both states are planned over the moved files before either is written. A
+# resource a plan creates, deletes or replaces stops the move; a change in
+# place goes on, and the result lists it.
+nothing_written() {
+  # nothing_written <repo> <src before> <dst before>
+  echo "$(grep -c 'state push' "$FAKE_TF_LOG")/$(holds "$1/states/src.tfstate") $(holds "$1/states/dst.tfstate")/$(ls -A "$1" | grep -c '^\.struct8-move-check')"
+}
+
+# `keep` leaves the source's code and goes nowhere: the next apply of the
+# source would delete it.
+repo=$(new_repo "x keep" "y")
+before_src=$(holds "$repo/states/src.tfstate"); before_dst=$(holds "$repo/states/dst.tfstate")
+sed -i '/"keep"/d' "$repo/src/main.tf"
+r=$(move "$repo" "" "$(spec dst terraform_data.x terraform_data.x)")
+check "a resource the source would delete stops the move" "yes/yes" \
+  "$(contains 'STATUS=1' "$r")/$(contains 'PUBLISHED_FAILURE stage=check' "$r")"
+check "and the refusal names it, its state and the change" "yes/yes" \
+  "$(contains 'Error: the move would change resources in the cloud' "$r")/$(contains '  - terraform_data.keep would be deleted, in the state of src' "$r")"
+check "with nothing written and no copy of a folder left" "0/$before_src $before_dst/0" "$(nothing_written "$repo")"
+
+# An argument that forces a new resource in the destination's code.
+repo=$(new_repo "x" "y")
+before_src=$(holds "$repo/states/src.tfstate"); before_dst=$(holds "$repo/states/dst.tfstate")
+sed -i '/"x"/d' "$repo/src/main.tf"
+printf 'resource "terraform_data" "x" {\n  input            = "x"\n  triggers_replace = "elsewhere"\n}\n' >> "$repo/dst/main.tf"
+r=$(KEEP_CODE=1 move "$repo" "" "$(spec dst terraform_data.x terraform_data.x)")
+check "a resource the destination would replace stops the move" "yes/yes" \
+  "$(contains 'STATUS=1' "$r")/$(contains '  - terraform_data.x would be replaced: deleted and created again, in the state of dst' "$r")"
+check "with nothing written" "0/$before_src $before_dst/0" "$(nothing_written "$repo")"
+
+# A resource the source declares and has not created yet: unrelated to the
+# move, and the check cannot tell it apart.
+repo=$(new_repo "x" "y")
+echo 'resource "terraform_data" "pending" { input = "p" }' >> "$repo/src/main.tf"
+r=$(move "$repo" "" "$(spec dst terraform_data.x terraform_data.x)")
+check "a resource a plan would create stops the move too" "yes/yes" \
+  "$(contains 'STATUS=1' "$r")/$(contains '  - terraform_data.pending would be created, in the state of src' "$r")"
+
+# A change in place: the input of the moved resource changes in the
+# destination's code.
+repo=$(new_repo "x" "y")
+sed -i '/"x"/d' "$repo/src/main.tf"
+echo 'resource "terraform_data" "x" { input = "x-tagged" }' >> "$repo/dst/main.tf"
+r=$(KEEP_CODE=1 move "$repo" "" "$(spec dst terraform_data.x terraform_data.x)")
+check "a change in place lets the move go on" "yes/x,y" \
+  "$(contains 'STATUS=0' "$r")/$(holds "$repo/states/dst.tfstate" | cut -d: -f2 | sed 's/terraform_data\.//g')"
+check "and the result lists it, with its state" "yes" "$(contains '{"from":"dst","to":"terraform_data.x"}' "$r")"
+
+# A plan that fails: the destination's code refers to a resource it does not
+# declare.
+repo=$(new_repo "x" "y")
+before_src=$(holds "$repo/states/src.tfstate"); before_dst=$(holds "$repo/states/dst.tfstate")
+echo 'resource "terraform_data" "reader" { input = terraform_data.nowhere.id }' >> "$repo/dst/main.tf"
+r=$(move "$repo" "" "$(spec dst terraform_data.x terraform_data.x)")
+check "a plan that fails stops the move" "yes/yes/yes" \
+  "$(contains 'STATUS=1' "$r")/$(contains 'PUBLISHED_FAILURE stage=check' "$r")/$(contains 'Error: the plan of dst over the moved state failed' "$r")"
+check "with Terraform's reason, and nothing written" "yes/0/$before_src $before_dst/0" \
+  "$(contains 'nowhere' "$r")/$(nothing_written "$repo")"
+
 # ================================================================ half-way
 repo=$(new_repo "x keep" "y")
 before_dst=$(holds "$repo/states/dst.tfstate")
@@ -344,7 +431,9 @@ check "and the source gets its resources back" "keep,terraform_data.x" \
 check "the failure says so, with Terraform's reason" "yes/yes" \
   "$(contains 'The resources went back to the state of src. Nothing moved.' "$r")/$(contains 'AccessDenied (simulated)' "$r")"
 check "the destination is untouched" "$before_dst" "$(holds "$repo/states/dst.tfstate")"
-check "the source's plan is clean again, with its code unchanged" "yes" "$(plan_is_clean "$repo/src")"
+# The app puts the components back, and the next push sends the code as it was.
+echo 'resource "terraform_data" "x" { input = "x" }' >> "$repo/src/main.tf"
+check "the source's plan is clean again, with its code as it was" "yes" "$(plan_is_clean "$repo/src")"
 
 # The destination's push wrote the state and then failed: putting the source
 # back would leave the resource in both states.

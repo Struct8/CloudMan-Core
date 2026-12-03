@@ -775,6 +775,12 @@ _publish_destroy_result() {
 }
 
 STATE_ENTRIES="$ENGINE_PATH/scripts/state-entries.mjs"
+STATE_MOVE="$ENGINE_PATH/scripts/state-move.mjs"
+
+# What a readonly init prints when the provider set or its versions changed in
+# the workspace, the only failures `init -upgrade` is run again for. A checksum
+# mismatch is not one of them: see DEPENDENCY LOCK in run_terraform_process.
+PROVIDER_SET_CHANGED="does not match configured version constraint|Inconsistent dependency lock file|required by this configuration but no version is selected|Provider dependency changes detected"
 
 # ==============================================================================
 # THE PROVIDER CONFIGURATIONS THE STATE STILL USES, FOR THE APP.
@@ -1160,13 +1166,25 @@ _refuse_state_rm() {
 # the code still declares it, the next apply tries to create it again.
 #
 # Runs inside the state's folder, after init. `requested` holds the addresses,
-# one per line.
+# one per line. With `move_json` (the manifest's `state_rm.move_to`), the
+# resources go to another state instead: see `move_to_state`.
 # ==============================================================================
+# Whether the manifest's `state_rm.move_to`, as the stage loop passes it, asks
+# for a move: anything but empty or `null`.
+is_state_move() {
+    [ -n "${1:-}" ] && [ "$1" != "null" ]
+}
+
 remove_from_state() {
-    local path="$1" requested="$2" label="$3"
+    local path="$1" requested="$2" label="$3" move_json="${4:-}" repo_root="${5:-}"
     local requests=() line="" state_json="" gone="" status=0
     local version_before="" version_after=""
     local removed_file="cloudman.state_rm.removed.json" after_file="cloudman.state_rm.after.json"
+
+    if is_state_move "$move_json"; then
+        move_to_state "$path" "$requested" "$label" "$move_json" "$repo_root"
+        return $?
+    fi
 
     while IFS= read -r line; do
         if [ -n "$line" ]; then requests+=("$line"); fi
@@ -1239,6 +1257,672 @@ remove_from_state() {
     _publish_state_rm_result "$path" "$removed_file" "$after_file" "$version_before" "$version_after"
     rm -f "$removed_file" "$after_file"
     echo -e "${GREEN}✅ ${label} Removed from the state.${NC}"
+}
+
+# ==============================================================================
+# MOVES RESOURCES FROM THIS STATE TO ANOTHER ONE, AND NOTHING IN THE CLOUD.
+#
+# `state_rm` with `move_to`: the resources leave this state and enter the state
+# of another folder of the same repository, with every attribute they had. No
+# provider is called and nothing is imported, so it works the same for every
+# cloud. The provider-specific part of moving by removal and import -- the id
+# each resource type is imported by -- does not exist here.
+#
+# HOW. Terraform 1.5.7 has no command that moves between two backends. It has
+# `terraform state mv -state=<file> -state-out=<file>`, which moves between two
+# state FILES. So the engine pulls both states, moves on the files, and pushes
+# both back. Measured with 1.5.7 on 2026-12-03: after the two pushes, the plan
+# of each state, with the resource declared in the destination's code and gone
+# from the source's, has no changes.
+#
+# THE CHECK, BEFORE ANY WRITE. The push that starts the move carries the code
+# of both states as it will be after the move. Before writing either state,
+# the engine plans each folder's code over its moved state file
+# (`_plan_moved_state`) and reads the plans (`state-move.mjs verdict`). A
+# resource either plan would create, delete or replace stops the move, and the
+# refusal names it, its state and the change: a resource left behind in the
+# source, a reference the move broke, or an attribute that depends on the
+# state the resource is in. Changes in place, a tag for instance, go on and
+# are listed in the result. Drift that has nothing to do with the move stops it
+# too: the check cannot tell it from a change the move causes. The plans read
+# the cloud, which is why a move signs in before it runs (PASSO 2).
+#
+# THE SOURCE IS WRITTEN FIRST. Between the two pushes the resource is either in
+# no state (source written first) or in both (destination first). In no state,
+# nothing deletes it. In both, the next apply of the source, whose code no
+# longer declares it, deletes it in the cloud. When the destination cannot be
+# written, the source gets its state back.
+#
+# WHAT GUARDS AGAINST A RUN IN BETWEEN. `terraform state push` refuses a state
+# whose serial is below the backend's, or the same serial with other content
+# (measured with 1.5.7, same day). Each `state mv` adds one to the serial of
+# both files, so after k moves they stand k above their backends, and a write
+# in between at any serial up to k-1 above would be overwritten: both files
+# are pushed exactly one above the serial read, and any write in between makes
+# the push refuse. (The push checks the file's serial and writes the one after
+# it.) And before the first push both states are read again and
+# compared with what was moved: a state written in between stops the move with
+# nothing written.
+#
+# A PUSH THAT FAILS IS READ AGAIN. A push can report an error after the backend
+# took the file: the S3 backend writes the object, then the digest in DynamoDB.
+# Putting the source back after a destination push that went through would
+# leave the resources in both states, and the next apply of the one whose code
+# does not declare them would delete them in the cloud. So after a failed push
+# the engine reads that state again: what it sent (the same lineage, outputs
+# and resources; the serial cannot tell) means the push went through; the
+# state it read before means it did not; anything else, and the engine writes
+# nothing more and says where the resources are. The source is put back only
+# over what the move wrote, never over a write of another run.
+#
+# The destination must not be another state of the same run: the two would
+# run Terraform in the same folder at the same time.
+#
+# A `from` the source state does not hold is skipped, and the result names it:
+# the app sends every address the moved components have in the source's code,
+# and one that was never applied has nothing to move. A `to` the destination
+# already holds stops the whole move.
+#
+# The state files stay on the runner for the length of the move, in a folder
+# only the runner's user reads, under RUNNER_TEMP, and are deleted when it ends.
+# GitHub empties RUNNER_TEMP at the start and end of every job, so a run
+# cancelled halfway does not leave them on a self-hosted runner either. They
+# hold attribute values, secrets included, as the state in the bucket does.
+#
+# Runs inside the source state's folder, after its init. `repo_root` is the
+# folder the state paths of the manifest start from.
+# ==============================================================================
+move_to_state() {
+    local path="$1" requested="$2" label="$3" move_json="$4" repo_root="$5"
+    local spec="" dest="" dest_dir="" line="" from="" to="" status=0 work=""
+    local root_real="" dest_real="" other=""
+    local requests=() froms=() tos=()
+
+    if ! spec=$(node "$STATE_MOVE" spec "$move_json" 2>&1); then
+        _refuse_state_rm "$path" request "$spec" "" "Nothing changed."
+        return 1
+    fi
+    dest=$(printf '%s\n' "$spec" | sed -n 1p)
+    while IFS=$'\t' read -r from to; do
+        if [ -n "$from" ]; then froms+=("$from"); tos+=("$to"); fi
+    done <<< "$(printf '%s\n' "$spec" | sed -n '2,$p')"
+
+    # A move names its resources in `move_to.moves` only, and `state_rm.addresses`
+    # stays empty. An engine from before the move ignores `move_to` and refuses an
+    # empty list, so it never runs a move as a plain removal, which would leave
+    # the resources in no state.
+    while IFS= read -r line; do
+        if [ -n "$line" ]; then requests+=("$line"); fi
+    done <<< "$requested"
+    if [ ${#requests[@]} -gt 0 ]; then
+        _refuse_state_rm "$path" request \
+            "Error: a move to another state also names resources to remove" \
+            "" \
+            "The request moves resources from ${path} to ${dest} and also names resources to remove from ${path}." \
+            "A move names its resources in the move only. Nothing changed."
+        return 1
+    fi
+
+    dest_dir="${repo_root%/}/${dest}"
+    # Inside the repository once every symlink is followed: state-move.mjs
+    # refuses `..` and absolute paths in the text, and this refuses a folder
+    # of the repository that leads out of it.
+    if [ -n "$repo_root" ] && [ -d "$dest_dir" ]; then
+        root_real=$(cd "$repo_root" && pwd -P)
+        dest_real=$(cd "$dest_dir" && pwd -P)
+        case "$dest_real/" in
+            "$root_real"/*) ;;
+            *)
+                _refuse_state_rm "$path" request \
+                    "Error: the destination of the move is outside the repository" \
+                    "" \
+                    "The folder ${dest} leads outside the repository of the states. Nothing changed."
+                return 1
+                ;;
+        esac
+        while IFS= read -r other; do
+            if [ -n "$other" ] && [ -d "${repo_root%/}/${other}" ] \
+                && [ "$(cd "${repo_root%/}/${other}" && pwd -P)" == "$dest_real" ] \
+                && [ "$dest_real" != "$(pwd -P)" ]; then
+                _refuse_state_rm "$path" request \
+                    "Error: the destination of the move is another state of this run" \
+                    "" \
+                    "This run also runs the state of ${dest}, and the two would use its folder at the same time." \
+                    "Move the resources in a run of their own. Nothing changed."
+                return 1
+            fi
+        done <<< "$(jq -r '.pipeline_stages[]?.states[]?.path // empty' "${MANIFEST_PATH:-/dev/null}" 2>/dev/null || true)"
+    fi
+    if [ -z "$repo_root" ] || [ ! -d "$dest_dir" ] || [ -z "$(cd "$dest_dir" && remote_backend_names)" ]; then
+        _refuse_state_rm "$path" destination \
+            "Error: the engine cannot open the destination state ${dest}" \
+            "" \
+            "The repository has no Terraform code with a backend block for ${dest}, so its state cannot be" \
+            "opened. Compile the destination state and run a plan, which sends its code to the repository," \
+            "then move the resources again. Nothing changed."
+        return 1
+    fi
+    if [ "$(cd "$dest_dir" && pwd -P)" == "$(pwd -P)" ]; then
+        _refuse_state_rm "$path" request \
+            "Error: the destination of the move is the state the resources are in" \
+            "" \
+            "Both sides of the move are ${path}. Nothing changed."
+        return 1
+    fi
+
+    if ! work=$(mktemp -d "${RUNNER_TEMP:-/tmp}/struct8-move.XXXXXX"); then
+        _refuse_state_rm "$path" read \
+            "Error: the engine could not make a working folder for the move" \
+            "" \
+            "Nothing changed."
+        return 1
+    fi
+    chmod 700 "$work"
+    _move_to_state_steps || status=$?
+    rm -rf "$work"
+    rm -f "$dest_dir/.struct8-live.log"
+    return $status
+}
+
+# Prints each argument on a line of its own; nothing for no arguments.
+_move_lines() {
+    local item
+    for item in "$@"; do printf '%s\n' "$item"; done
+}
+
+# Reads the state of the folder it runs in into `file`, and prints its head
+# (`<serial> <lineage>`, or `empty`), or `unreadable`.
+_pull_head() {
+    local file="$1"
+
+    if terraform state pull > "$file" 2>/dev/null && node "$STATE_MOVE" head < "$file" 2>/dev/null; then
+        return 0
+    fi
+    echo "unreadable"
+}
+
+# Gives the state file `file` the serial one above the one in `head`
+# (`<serial> <lineage>`, as `state-move.mjs head` prints it), with nothing
+# else in it changed.
+_set_moved_serial() {
+    local file="$1" head="$2" serial=""
+
+    serial=${head%% *}
+    case "$serial" in ''|*[!0-9]*) return 1 ;; esac
+    node "$STATE_MOVE" reserial "$((serial + 1))" < "$file" > "$file.serial" || { rm -f "$file.serial"; return 1; }
+    mv -f "$file.serial" "$file"
+}
+
+# Inits the state of the folder it runs in, from its own backend block, and
+# writes what the state holds to `out`. Runs in a subshell, inside the
+# destination's folder: BACKEND_INIT_ARGS and the folder change stay there.
+#
+# The dependency lock is put back byte for byte, and one that did not exist is
+# removed: the move starts no provider, so whatever init selected is not a
+# selection to record in the repository.
+_open_state_for_move() {
+    local out="$1" lock_copy="" status=0
+
+    if ! backend_init_args; then return 1; fi
+
+    if [ -f .terraform.lock.hcl ]; then
+        lock_copy=$(mktemp) && cp .terraform.lock.hcl "$lock_copy"
+        terraform init -reconfigure -input=false -lockfile=readonly "${BACKEND_INIT_ARGS[@]}" \
+            > "$work/destination.init.log" 2>&1 || status=$?
+        cat "$work/destination.init.log"
+        if [ $status -ne 0 ] && grep -qE "$PROVIDER_SET_CHANGED" "$work/destination.init.log"; then
+            status=0
+            terraform init -reconfigure -input=false -upgrade "${BACKEND_INIT_ARGS[@]}" || status=$?
+        fi
+        if [ -n "$lock_copy" ]; then cp "$lock_copy" .terraform.lock.hcl; rm -f "$lock_copy"; fi
+    else
+        terraform init -reconfigure -input=false "${BACKEND_INIT_ARGS[@]}" || status=$?
+        rm -f .terraform.lock.hcl
+    fi
+    if [ $status -ne 0 ]; then return $status; fi
+
+    terraform state pull > "$out"
+}
+
+# Puts the source state back as it was before the move, after its push went
+# through and the destination's did not. Only over the file the move wrote: a
+# state another run wrote since then is not the move's to replace, and the
+# resources stay in no state, which deletes nothing. The serial has to be above
+# the one in the backend, or `terraform state push` refuses it. Runs in the
+# source's folder.
+_put_source_back() {
+    local current="" serial=""
+
+    current=$(_pull_head "$work/source.now.tfstate")
+    if [ "$current" == "unreadable" ] \
+        || ! node "$STATE_MOVE" same "$work/source.tfstate" < "$work/source.now.tfstate" 2>/dev/null; then
+        echo "The state of ${path} changed after the move wrote it, or could not be read; the engine does not write over it."
+        return 1
+    fi
+    serial=${current%% *}
+    case "$serial" in ''|*[!0-9]*) return 1 ;; esac
+    node "$STATE_MOVE" reserial "$((serial + 1))" < "$work/source.before.tfstate" > "$work/source.back.tfstate" \
+        || return 1
+    run_tf_with_stale_lock_recovery terraform state push -lock=true -- "$work/source.back.tfstate"
+}
+
+# Plans the code of `folder` over the state file `state`: the plan's JSON goes
+# to $work/<name>.plan.json and its output to $work/<name>.plan.log.
+#
+# Neither the folder nor its backend is touched. The plan runs in a copy of
+# the folder made beside it, at the same depth, so that a relative path in the
+# code (`${path.module}/../src`) leads where it leads from the folder. The
+# copy's backend is replaced by a local one that reads a copy of `state`
+# (`state-move.mjs backend`). Providers go to a cache of the move's own, in
+# `work`: the second plan reuses what the first downloaded, and no cache of the
+# runner is written. The copy is deleted whatever the plan returns.
+_plan_moved_state() {
+    local folder="$1" state="$2" name="$3" copy="" entry="" status=0
+
+    copy=$(mktemp -d "$(dirname "$folder")/.struct8-move-check.XXXXXX") || return 1
+    for entry in "$folder"/* "$folder"/.[!.]*; do
+        [ -e "$entry" ] || continue
+        case "$(basename "$entry")" in
+            .terraform|.struct8-*) continue ;;
+        esac
+        cp -R "$entry" "$copy/" || status=$?
+    done
+    cp "$state" "$work/$name.check.tfstate" || status=$?
+    node "$STATE_MOVE" backend "$work/$name.check.tfstate" > "$copy/struct8_move_check_override.tf.json" || status=$?
+    if [ $status -eq 0 ]; then
+        (
+            cd "$copy" || exit 1
+            export TF_PLUGIN_CACHE_DIR="$work/plugins"
+            terraform init -input=false -reconfigure \
+                && terraform plan -input=false -lock=false -out="$work/$name.tfplan" \
+                && terraform show -json "$work/$name.tfplan" > "$work/$name.plan.json"
+        ) > "$work/$name.plan.log" 2>&1 || status=$?
+    fi
+    rm -rf "$copy"
+    return $status
+}
+
+# Whether `address`, from a plan, is or is inside one of the addresses after
+# the first argument: a module call moves whole, and its resources are planned
+# as `module.x.<type>.<name>`.
+_address_under() {
+    local address="$1" item
+    shift
+    for item in "$@"; do
+        case "$address" in
+            "$item"|"$item".*|"$item"\[*) return 0 ;;
+        esac
+    done
+    return 1
+}
+
+# The check of a move, before any write: see the header of `move_to_state`.
+# Reads and sets the variables of `_move_to_state_steps`, and writes the
+# changes in place to $work/updates.json. Returns 1 when the move stops, with
+# the refusal published.
+_check_moved_states() {
+    local side="" folder="" name="" verdict="" change="" address="" words=""
+    local refusals=() updates=()
+
+    mkdir -p "$work/plugins"
+    echo "🔎 ${label} Planning ${path} and ${dest} with the code sent with the move, over the states as the move leaves them..."
+    for side in source destination; do
+        if [ "$side" == "source" ]; then
+            folder=$(pwd -P)
+            name="$path"
+        else
+            folder=$(cd "$dest_dir" && pwd -P)
+            name="$dest"
+        fi
+        if ! _plan_moved_state "$folder" "$work/$side.tfstate" "$side"; then
+            cat "$work/$side.plan.log" 2>/dev/null || true
+            {
+                echo "Error: the plan of ${name} over the moved state failed"
+                echo ""
+                awk '/^╷/ || /Error:/ { found = 1 } found' "$work/$side.plan.log" 2>/dev/null | head -n 40
+                echo ""
+                echo "The engine checks a move with the plan of both states. Nothing was written to either state."
+            } > "$log"
+            publish_state_rm_failure "$path" check "$log"
+            return 1
+        fi
+        cat "$work/$side.plan.log"
+        if ! verdict=$(node "$STATE_MOVE" verdict "$work/$side.plan.json" 2>&1); then
+            _refuse_state_rm "$path" check "$verdict" "" "Nothing was written to either state."
+            return 1
+        fi
+        while IFS=$'\t' read -r change address; do
+            [ -n "$address" ] || continue
+            # A resource that was never applied moves in the code only: the
+            # destination creates it, as the source would have.
+            if [ "$side" == "destination" ] && [ "$change" == "create" ] \
+                && [ ${#skipped_to[@]} -gt 0 ] && _address_under "$address" "${skipped_to[@]}"; then
+                continue
+            fi
+            case "$change" in
+                update)  updates+=("${name}"$'\t'"${address}"); continue ;;
+                create)  words="would be created" ;;
+                delete)  words="would be deleted" ;;
+                replace) words="would be replaced: deleted and created again" ;;
+                *)       words="would change (${change})" ;;
+            esac
+            refusals+=("  - ${address} ${words}, in the state of ${name}")
+        done <<< "$verdict"
+    done
+
+    if [ ${#refusals[@]} -gt 0 ]; then
+        _refuse_state_rm "$path" check \
+            "Error: the move would change resources in the cloud" \
+            "" \
+            "The plans of ${path} and ${dest}, with the code sent with the move and the states as the move leaves them:" \
+            "${refusals[@]}" \
+            "" \
+            "Nothing was written to either state."
+        return 1
+    fi
+
+    _move_lines "${updates[@]}" | node "$STATE_MOVE" pairs > "$work/updates.json" 2>/dev/null \
+        || echo '[]' > "$work/updates.json"
+    if [ ${#updates[@]} -gt 0 ]; then
+        echo "ℹ️  ${label} The plans change these resources in place, and the move goes on:"
+        printf '   - %s\n' "${updates[@]//$'\t'/: }"
+    fi
+    return 0
+}
+
+# The steps of `move_to_state`, which owns the variables and deletes `work`
+# whatever they return.
+_move_to_state_steps() {
+    local i=0 gone="" free="" head_source="" head_dest="" now="" dest_now=""
+    local moving_from=() moving_to=() skipped=() skipped_to=() taken=()
+    local version_before="" version_after="" dest_version_before="" dest_version_after=""
+    local log="./.struct8-live.log" push_error=""
+
+    # ---- What the source state holds.
+    if ! terraform state pull > "$work/source.tfstate" 2>"$log"; then
+        cat "$log"
+        publish_state_rm_failure "$path" read "$log"
+        return 1
+    fi
+    cp "$work/source.tfstate" "$work/source.before.tfstate"
+    if ! head_source=$(node "$STATE_MOVE" head < "$work/source.tfstate") \
+        || ! gone=$(node "$STATE_ENTRIES" missing "${froms[@]}" < "$work/source.tfstate"); then
+        _refuse_state_rm "$path" read \
+            "Error: the state of ${path} could not be listed" \
+            "" \
+            "The engine read the state and could not list what it holds. Nothing changed."
+        return 1
+    fi
+    for i in "${!froms[@]}"; do
+        if printf '%s\n' "$gone" | grep -qxF -- "${froms[$i]}"; then
+            skipped+=("${froms[$i]}")
+            skipped_to+=("${tos[$i]}")
+        else
+            moving_from+=("${froms[$i]}")
+            moving_to+=("${tos[$i]}")
+        fi
+    done
+
+    # ---- What the destination state holds.
+    echo "📦 ${label} Opening the destination state ${dest}..."
+    if ! ( cd "$dest_dir" && _open_state_for_move "$work/destination.tfstate" ) > "$work/destination.log" 2>&1; then
+        cat "$work/destination.log"
+        cp "$work/destination.log" "$log"
+        printf '\n%s\n' "The engine could not open the state of ${dest}. Nothing changed." >> "$log"
+        publish_state_rm_failure "$path" destination "$log"
+        return 1
+    fi
+    if ! head_dest=$(node "$STATE_MOVE" head < "$work/destination.tfstate"); then
+        _refuse_state_rm "$path" destination \
+            "Error: the state of ${dest} could not be read" \
+            "" \
+            "What the engine read for the destination is not a Terraform state. Nothing changed."
+        return 1
+    fi
+    if [ "$head_dest" == "empty" ]; then
+        # Never written: `state mv` makes the file, with a lineage of its own.
+        rm -f "$work/destination.tfstate"
+    elif [ ${#moving_to[@]} -gt 0 ]; then
+        if ! free=$(node "$STATE_ENTRIES" missing "${moving_to[@]}" < "$work/destination.tfstate"); then
+            _refuse_state_rm "$path" destination \
+                "Error: the state of ${dest} could not be listed" \
+                "" \
+                "The engine read the destination state and could not list what it holds. Nothing changed."
+            return 1
+        fi
+        for i in "${!moving_to[@]}"; do
+            if ! printf '%s\n' "$free" | grep -qxF -- "${moving_to[$i]}"; then
+                taken+=("  - ${moving_to[$i]}")
+            fi
+        done
+    fi
+    if [ ${#taken[@]} -gt 0 ]; then
+        _refuse_state_rm "$path" request \
+            "Error: the state of ${dest} already holds a resource at the address of one being moved" \
+            "" \
+            "Already in the state of ${dest}:" \
+            "${taken[@]}" \
+            "" \
+            "Nothing was moved, the other resources named included."
+        return 1
+    fi
+
+    if [ ${#moving_from[@]} -eq 0 ]; then
+        echo "ℹ️  ${label} The state of ${path} holds none of the resources named; nothing to move."
+        node "$STATE_ENTRIES" resolve < "$work/source.tfstate" > "$work/removed.json" 2>/dev/null || echo '{}' > "$work/removed.json"
+        node "$STATE_ENTRIES" list < "$work/source.tfstate" > "$work/after.json" 2>/dev/null || echo '{}' > "$work/after.json"
+        if [ -f "$work/destination.tfstate" ]; then
+            node "$STATE_ENTRIES" list < "$work/destination.tfstate" > "$work/dest-after.json" 2>/dev/null || echo '{}' > "$work/dest-after.json"
+        else
+            echo '{}' > "$work/dest-after.json"
+        fi
+        version_before=$(state_object_version)
+        dest_version_before=$(cd "$dest_dir" && state_object_version)
+        _publish_state_mv_result "$version_before" "$version_before" "$head_dest" "$dest_version_before" "$dest_version_before"
+        return 0
+    fi
+
+    node "$STATE_ENTRIES" resolve "${moving_from[@]}" < "$work/source.tfstate" > "$work/removed.json" 2>/dev/null \
+        || echo '{}' > "$work/removed.json"
+
+    # ---- The move, on the two files. Nothing is written to a backend yet.
+    mkdir -p "$work/mv"
+    : > "$log"
+    for i in "${!moving_from[@]}"; do
+        if ! ( cd "$work/mv" && terraform state mv -lock=false \
+                -state=../source.tfstate -state-out=../destination.tfstate \
+                -- "${moving_from[$i]}" "${moving_to[$i]}" ) >> "$log" 2>&1; then
+            printf '\n%s\n' "Nothing was written to either state." >> "$log"
+            cat "$log"
+            publish_state_rm_failure "$path" move "$log"
+            return 1
+        fi
+    done
+
+    # ---- One serial above what each backend held: see the header. A
+    # destination never written takes the serial `state mv` gave it.
+    if ! _set_moved_serial "$work/source.tfstate" "$head_source" \
+        || { [ "$head_dest" != "empty" ] && ! _set_moved_serial "$work/destination.tfstate" "$head_dest"; }; then
+        _refuse_state_rm "$path" move \
+            "Error: the engine could not set the serial of the moved states" \
+            "" \
+            "Nothing was written to either state."
+        return 1
+    fi
+
+    # ---- The check: the plan of each state over its moved file.
+    _check_moved_states || return 1
+
+    # ---- Neither state may have changed since it was read.
+    now=$(terraform state pull 2>/dev/null | node "$STATE_MOVE" head 2>/dev/null) || now="unreadable"
+    dest_now=$( (cd "$dest_dir" && terraform state pull 2>/dev/null) | node "$STATE_MOVE" head 2>/dev/null) \
+        || dest_now="unreadable"
+    if [ "$now" != "$head_source" ] || [ "$dest_now" != "$head_dest" ]; then
+        _refuse_state_rm "$path" push \
+            "Error: a state changed while the move was being prepared" \
+            "" \
+            "The state of ${path} or of ${dest} was written after the engine read it, by another run" \
+            "or by hand. Nothing was written to either state. Move the resources again."
+        return 1
+    fi
+
+    version_before=$(state_object_version)
+    dest_version_before=$(cd "$dest_dir" && state_object_version)
+
+    # ---- The source first: see the header.
+    echo "📤 ${label} Writing the state of ${path} without the resources moved:"
+    printf '   - %s\n' "${moving_from[@]}"
+    if ! run_tf_with_stale_lock_recovery terraform state push -lock=true -- "$work/source.tfstate"; then
+        # Read again: the push may have gone through before it failed.
+        now=$(_pull_head "$work/source.now.tfstate")
+        if [ "$now" == "$head_source" ]; then
+            printf '\n%s\n' "Nothing was written to either state." >> "$log"
+            publish_state_rm_failure "$path" push "$log"
+            return 1
+        fi
+        if [ "$now" == "unreadable" ] \
+            || ! node "$STATE_MOVE" same "$work/source.tfstate" < "$work/source.now.tfstate" 2>/dev/null; then
+            push_error=$(cat "$log" 2>/dev/null || true)
+            {
+                echo "Error: the state of ${path} could not be written, and the engine cannot tell whether it holds these resources"
+                printf '  - %s\n' "${moving_from[@]}"
+                echo "If it does not, they are in no state, which deletes nothing in the cloud. Version ${version_before:-unknown}"
+                echo "of the state object of ${path} holds them. Nothing was written to the state of ${dest}."
+                echo ""
+                printf '%s\n' "$push_error"
+            } > "$log"
+            cat "$log"
+            publish_state_rm_failure "$path" push "$log"
+            return 1
+        fi
+        echo "ℹ️  ${label} The push reported an error, and the state of ${path} holds what it sent: the move goes on."
+    fi
+
+    echo "📥 ${label} Writing the state of ${dest} with them."
+    if ! ( cd "$dest_dir" && run_tf_with_stale_lock_recovery terraform state push -lock=true -- "$work/destination.tfstate" ); then
+        push_error=$(cat "$dest_dir/.struct8-live.log" 2>/dev/null || true)
+        # Read again: a push that went through before it failed must not send
+        # the resources back, or they would be in both states.
+        dest_now=$(cd "$dest_dir" && _pull_head "$work/destination.now.tfstate")
+        if [ "$dest_now" != "unreadable" ] && [ "$dest_now" != "$head_dest" ] \
+            && node "$STATE_MOVE" same "$work/destination.tfstate" < "$work/destination.now.tfstate" 2>/dev/null; then
+            echo "ℹ️  ${label} The push reported an error, and the state of ${dest} holds what it sent: the move went through."
+        elif [ "$dest_now" == "$head_dest" ] && _put_source_back; then
+            {
+                echo "Error: the state of ${dest} could not be written"
+                echo ""
+                echo "The resources went back to the state of ${path}. Nothing moved."
+                echo ""
+                printf '%s\n' "$push_error"
+            } > "$log"
+            cat "$log"
+            publish_state_rm_failure "$path" push "$log"
+            return 1
+        else
+            {
+                echo "Error: the state of ${dest} could not be written, and ${path} could not get its resources back"
+                echo "These resources may be in no state now, which deletes nothing in the cloud:"
+                printf '  - %s\n' "${moving_from[@]}"
+                echo "Version ${version_before:-unknown} of the state object of ${path} holds them."
+                echo ""
+                printf '%s\n' "$push_error"
+            } > "$log"
+            cat "$log"
+            publish_state_rm_failure "$path" push "$log"
+            return 1
+        fi
+    fi
+
+    version_after=$(state_object_version)
+    dest_version_after=$(cd "$dest_dir" && state_object_version)
+    terraform state pull 2>/dev/null | node "$STATE_ENTRIES" list > "$work/after.json" 2>/dev/null \
+        || echo '{}' > "$work/after.json"
+    (cd "$dest_dir" && terraform state pull 2>/dev/null) | node "$STATE_ENTRIES" list > "$work/dest-after.json" 2>/dev/null \
+        || echo '{}' > "$work/dest-after.json"
+
+    _publish_state_mv_result "$version_before" "$version_after" "$head_dest" "$dest_version_before" "$dest_version_after"
+    echo -e "${GREEN}✅ ${label} Moved to the state of ${dest}.${NC}"
+}
+
+# The result of a move, in the removal's file: `removed` is what left the
+# source, as a removal reports it, and `moved_to` says where it went. Reads the
+# variables of `_move_to_state_steps` and the files it left in `work`.
+_publish_state_mv_result() {
+    local version_before="$1" version_after="$2" head_dest="$3" dest_version_before="$4" dest_version_after="$5"
+    local dest_serial="" dest_lineage="" i=0 f
+
+    if [ "$head_dest" != "empty" ]; then
+        dest_serial=${head_dest%% *}
+        dest_lineage=${head_dest#* }
+    fi
+    for i in "${!moving_from[@]}"; do
+        printf '%s\t%s\n' "${moving_from[$i]}" "${moving_to[$i]}"
+    done | node "$STATE_MOVE" pairs > "$work/moves.json" 2>/dev/null || echo '[]' > "$work/moves.json"
+    _move_lines "${skipped[@]}" | node "$STATE_MOVE" lines > "$work/skipped.json" 2>/dev/null \
+        || echo '[]' > "$work/skipped.json"
+
+    for f in "$work/removed.json" "$work/after.json" "$work/dest-after.json"; do
+        if ! [ -s "$f" ] || ! jq -e . "$f" >/dev/null 2>&1; then echo '{}' > "$f"; fi
+    done
+    for f in "$work/moves.json" "$work/skipped.json" "$work/updates.json"; do
+        if ! [ -s "$f" ] || ! jq -e . "$f" >/dev/null 2>&1; then echo '[]' > "$f"; fi
+    done
+
+    if jq -n \
+        --slurpfile removed "$work/removed.json" \
+        --slurpfile after "$work/after.json" \
+        --slurpfile dest_after "$work/dest-after.json" \
+        --slurpfile moves "$work/moves.json" \
+        --slurpfile skipped "$work/skipped.json" \
+        --slurpfile updates "$work/updates.json" \
+        --arg dest "$dest" \
+        --arg version_before "$version_before" \
+        --arg version_after "$version_after" \
+        --arg dest_serial "$dest_serial" \
+        --arg dest_lineage "$dest_lineage" \
+        --arg dest_version_before "$dest_version_before" \
+        --arg dest_version_after "$dest_version_after" \
+        --arg run_url "${GITHUB_SERVER_URL:-https://github.com}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+        --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+        'def version($v): if $v == "" then null else $v end;
+         ($removed[0]) as $r | ($after[0]) as $a | ($dest_after[0]) as $d |
+         {
+            timestamp: $ts,
+            cloudman_result: { action: "state_rm", outcome: "succeeded", run_url: $run_url },
+            removed: ($r.matched // []),
+            state_before: {
+                serial: $r.serial, lineage: $r.lineage,
+                object_version: version($version_before)
+            },
+            state_after: {
+                serial: $a.serial, lineage: $a.lineage,
+                object_version: version($version_after)
+            },
+            resources: ($a.resources // null),
+            moved_to: {
+                path: $dest,
+                moves: ($moves[0] // []),
+                skipped: ($skipped[0] // []),
+                updates: (($updates[0] // []) | map({ state: .from, address: .to })),
+                state_before: {
+                    serial: (if $dest_serial == "" then null else ($dest_serial | tonumber) end),
+                    lineage: version($dest_lineage),
+                    object_version: version($dest_version_before)
+                },
+                state_after: {
+                    serial: $d.serial, lineage: $d.lineage,
+                    object_version: version($dest_version_after)
+                },
+                resources: ($d.resources // null)
+            }
+         }' > state_rm_result.json && gzip -9 -f state_rm_result.json; then
+        publish_engine_artifact "$path" state_rm_result.json.gz
+        echo -e "${GREEN}📄 [${path}] state_rm_result.json.gz published.${NC}"
+    else
+        echo -e "${RED}❌ [${path}] Could not build state_rm_result.json; refusing to publish it.${NC}"
+    fi
+
+    rm -f state_rm_result.json state_rm_result.json.gz
 }
 
 # ==============================================================================
@@ -1492,6 +2176,13 @@ run_terraform_process() {
     # additional_auth for the sign-in; see sign_in_credentials. "[]" for a
     # manifest that does not bring them.
     local credentials_json=${8:-[]}
+    # The manifest's `state_rm.move_to`, when the removal moves the resources to
+    # another state (`move_to_state`). Empty for every other action.
+    local state_mv_json=${9:-}
+    # The folder the manifest's state paths start from, for the destination of a
+    # move: the subshell below goes into this state's own folder.
+    local repo_root
+    repo_root=$(pwd)
     local label="[$path]"
 
     local color=$BLUE
@@ -1680,7 +2371,7 @@ run_terraform_process() {
             if [ -f .terraform.lock.hcl ]; then
                 _stream_cmd terraform init -reconfigure -input=false -lockfile=readonly \
                     "${BACKEND_INIT_ARGS[@]}" || INIT_STATUS=$?
-                if [ $INIT_STATUS -ne 0 ] && grep -qE "does not match configured version constraint|Inconsistent dependency lock file|required by this configuration but no version is selected|Provider dependency changes detected" ./.struct8-live.log; then
+                if [ $INIT_STATUS -ne 0 ] && grep -qE "$PROVIDER_SET_CHANGED" ./.struct8-live.log; then
                     echo -e "${YELLOW}🔏 ${label} Provider set changed in the workspace; recording a new dependency lock.${NC}"
                     INIT_STATUS=0
                     _stream_cmd terraform init -reconfigure -input=false -upgrade \
@@ -1721,8 +2412,12 @@ run_terraform_process() {
         # to the state's own cloud would add one more way to fail, to an action
         # that exists for the runs where something about that cloud already
         # fails. See `remove_from_state`.
-        if [ "$action" == "state_rm" ]; then
-            remove_from_state "$path" "$state_rm_addresses" "$label" || exit $?
+        #
+        # A move to another state signs in first and leaves after PASSO 2: it
+        # plans both states before writing them, and a plan reads the cloud.
+        # See `move_to_state`.
+        if [ "$action" == "state_rm" ] && ! is_state_move "$state_mv_json"; then
+            remove_from_state "$path" "$state_rm_addresses" "$label" "" "$repo_root" || exit $?
             exit 0
         fi
 
@@ -1951,6 +2646,17 @@ run_terraform_process() {
             if [ "$provider" != "cloudflare" ]; then
                  echo "⚠️  Warning: no authentication script found for '$provider'."
             fi
+        fi
+
+        # ---------------------------------------------------------
+        # MOVE TO ANOTHER STATE: leaves after the credentials
+        # ---------------------------------------------------------
+        # The removal without a move left before PASSO 2. A move plans the
+        # source and the destination over the moved states before it writes
+        # either, and those plans read the cloud with these credentials.
+        if [ "$action" == "state_rm" ]; then
+            remove_from_state "$path" "$state_rm_addresses" "$label" "$state_mv_json" "$repo_root" || exit $?
+            exit 0
         fi
 
         # ---------------------------------------------------------
@@ -3108,6 +3814,7 @@ SCH_CREDENTIALS=()
 SCH_ACTION=()
 SCH_TRAFFIC=()
 SCH_STATE_RM=()
+SCH_STATE_MV=()
 SCH_DEPS=()
 SCH_STATUS=()
 SCH_PID=()
@@ -3193,6 +3900,7 @@ run_dependency_schedule() {
         SCH_ACTION+=("$(echo "$state" | jq -r '.action // empty')")
         SCH_TRAFFIC+=("$(echo "$state" | jq -c '.traffic // empty')")
         SCH_STATE_RM+=("$(echo "$state" | jq -r '(.state_rm.addresses? // []) | if type == "array" then .[] else empty end | strings')")
+        SCH_STATE_MV+=("$(echo "$state" | jq -c '.state_rm.move_to? // empty')")
         SCH_DEPS+=("$(echo "$state" | jq -r '(.depends_on // [])[]')")
         SCH_STATUS+=("pending")
         SCH_PID+=("")
@@ -3247,7 +3955,8 @@ run_dependency_schedule() {
                     set +e
                     run_terraform_process "$path" "${SCH_ACTION[$k]:-$ACTION}" \
                         "${SCH_TARGET_AUTH[$k]}" "${SCH_PROVIDER[$k]}" "${SCH_ADD_AUTH[$k]}" \
-                        "${SCH_TRAFFIC[$k]}" "${SCH_STATE_RM[$k]}" "${SCH_CREDENTIALS[$k]}"
+                        "${SCH_TRAFFIC[$k]}" "${SCH_STATE_RM[$k]}" "${SCH_CREDENTIALS[$k]}" \
+                        "${SCH_STATE_MV[$k]}"
                     echo "$?" > "$SCH_DONE_DIR/$k"
                 ) &
                 SCH_PID[$k]=$!
@@ -3370,6 +4079,8 @@ for (( i=0; i<$TOTAL_STAGES; i++ )); do
         # same per-state field as `traffic`, for the same reason: the action can
         # be this state's alone.
         state_rm_addresses=$(echo "$state" | jq -r '(.state_rm.addresses? // []) | if type == "array" then .[] else empty end | strings')
+        # And where they go, when the removal moves them to another state.
+        state_mv_json=$(echo "$state" | jq -c '.state_rm.move_to? // empty')
 
         if [ ! -d "$path" ]; then
              echo "⚠️  Directory $path does not exist. Skipping."
@@ -3386,7 +4097,7 @@ for (( i=0; i<$TOTAL_STAGES; i++ )); do
             # outcome to the wrong state would clear the badge of a resource that
             # is still being created.
             report_state_progress "$path" "running" "$STATE_INDEX" "$STATE_TOTAL"
-            run_terraform_process "$path" "$state_action" "$target_auth" "$provider" "$additional_auth" "$traffic" "$state_rm_addresses" "$credentials" &
+            run_terraform_process "$path" "$state_action" "$target_auth" "$provider" "$additional_auth" "$traffic" "$state_rm_addresses" "$credentials" "$state_mv_json" &
             PAR_PIDS+=("$!")
             PAR_PATHS+=("$path")
             PAR_IDX+=("$STATE_INDEX")
@@ -3400,7 +4111,7 @@ for (( i=0; i<$TOTAL_STAGES; i++ )); do
             fi
         else
             report_state_progress "$path" "running" "$STATE_INDEX" "$STATE_TOTAL"
-            run_terraform_process "$path" "$state_action" "$target_auth" "$provider" "$additional_auth" "$traffic" "$state_rm_addresses" "$credentials"
+            run_terraform_process "$path" "$state_action" "$target_auth" "$provider" "$additional_auth" "$traffic" "$state_rm_addresses" "$credentials" "$state_mv_json"
             if [ $? -ne 0 ]; then
                 report_state_progress "$path" "failed" "$STATE_INDEX" "$STATE_TOTAL"
                 failed=1

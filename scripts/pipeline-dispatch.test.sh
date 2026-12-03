@@ -138,7 +138,7 @@ check "traffic runs and exits before PASSO 3, so it never reaches the chain" "2"
 # cloud is what fails. Removing the exit sends it to the else.
 init_to_passo2=$(awk '/PASSO 1: TERRAFORM INIT/{f=1} f && /PASSO 2: PREPARA/{exit} f' "$PIPELINE" | tr -d '\r')
 state_rm_exit=$(printf '%s\n' "$init_to_passo2" \
-  | grep -cE '^        if \[ "\$action" == "state_rm" \]; then$|^            remove_from_state "\$path" "\$state_rm_addresses" "\$label" \|\| exit \$\?$|^            exit 0$')
+  | grep -cE '^        if \[ "\$action" == "state_rm" \]; then$|^            remove_from_state "\$path" "\$state_rm_addresses" "\$label" "\$state_mv_json" "\$repo_root" \|\| exit \$\?$|^            exit 0$')
 check "state_rm runs and exits before PASSO 2, so it signs in to nothing and never reaches the chain" "3" "$state_rm_exit"
 
 state_rm_after_init=$(printf '%s\n' "$init_to_passo2" | awk '/INIT_STATUS -ne 0/{i=NR} /"\$action" == "state_rm" \]; then$/ && /^        if/{s=NR} END{print (i && s && i < s) ? "yes" : "no"}')

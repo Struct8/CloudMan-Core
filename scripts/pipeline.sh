@@ -1565,6 +1565,13 @@ _check_moved_states() {
     local refusals=() updates=()
 
     mkdir -p "$work/plugins"
+    # The run links the external repositories it cloned (`.external_modules`)
+    # into the folder of each state it runs, and a move runs from the source's
+    # folder only. The destination's code reads them through the same relative
+    # path, a Lambda's source among them, so its folder gets the link too.
+    if [ -e .external_modules ] && [ ! -e "$dest_dir/.external_modules" ]; then
+        ln -sfn "$(readlink -f .external_modules)" "$dest_dir/.external_modules"
+    fi
     echo "🔎 ${label} Planning ${path} and ${dest} with the code sent with the move, over the states as the move leaves them..."
     for side in source destination; do
         if [ "$side" == "source" ]; then

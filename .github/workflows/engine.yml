@@ -33,6 +33,9 @@ on:
         #
         # Quem gera o workflow do cliente já conhece o valor (é o mesmo do
         # `uses: ...@<ref>`) e deve emitir os dois juntos.
+        #
+        # A channel name or a full commit of `devlocal`; the `engine_ref` of the
+        # manifest wins over it (see "Analyze Manifest Requirements").
         required: false
         type: string
         default: "main"
@@ -263,12 +266,22 @@ jobs:
           # are separate on purpose: `devlocal` is whoever is running the
           # frontend from localhost, `dev` is the deployed dev environment, and
           # they must be able to hold different code at the same time.
+          #
+          # A FULL COMMIT is the other accepted value (2026-12-03). A published
+          # app names the engine commit it was tested with, so every stage and
+          # each blue/green color runs exactly that engine, whatever the
+          # branches do afterwards (docs/engine-no-release.md in the app
+          # repository). Only the shape is checked here; that the commit is one
+          # of `devlocal` is checked right after the checkout, by "Verify Engine
+          # Commit", before any of its code runs.
           case "$ENGINE_REF" in
             devlocal|dev|test|alpha|main) ;;
             *)
-              echo "❌ Engine channel '$ENGINE_REF' is not one this engine serves."
-              echo "   Served today: devlocal, dev, test, alpha, main."
-              exit 1
+              if ! [[ "$ENGINE_REF" =~ ^[0-9a-f]{40}$ ]]; then
+                echo "❌ Engine channel '$ENGINE_REF' is not one this engine serves."
+                echo "   Served today: devlocal, dev, test, alpha, main, or a full commit of devlocal."
+                exit 1
+              fi
               ;;
           esac
 
@@ -456,13 +469,72 @@ jobs:
           # fall back to GITHUB_TOKEN, which is enough while the engine is
           # public or internal to the org.
           token: ${{ steps.gatekeeper.outputs.token || secrets.GITHUB_TOKEN }}
+          # The whole history, so the next step can tell whether the commit is
+          # one of `devlocal`. This repository is about 1.2 MB packed
+          # (2026-12-03).
+          fetch-depth: 0
+
+      # NOTHING FROM THE ENGINE CHECKOUT RUNS BEFORE THIS STEP.
+      #
+      # GitHub serves any commit of a repository's fork network by its SHA, so
+      # a manifest could name a commit pushed to a fork of this public
+      # repository, and the checkout above would fetch it. A commit is accepted
+      # only when it is the one checked out and `devlocal` contains it.
+      # `devlocal` refuses deletion and force-push (ruleset "Engine channels"),
+      # so a commit accepted once stays accepted.
+      #
+      # The channel names are checked again here because "Analyze Manifest
+      # Requirements" passes the input through unchecked when the manifest is
+      # empty.
+      #
+      # On a refusal the checkout is deleted. "Release orphaned locks" runs
+      # after any failure and calls a script from it.
+      - name: 🔒 Verify Engine Commit
+        if: steps.manifest_check.outputs.skip != 'true'
+        shell: bash
+        env:
+          ENGINE_DIR: .struct8-engine
+          ENGINE_REF_REQUESTED: ${{ steps.manifest_check.outputs.engine_ref || inputs.engine_ref }}
+        run: |
+          ENGINE_HEAD=$(git -C "$ENGINE_DIR" rev-parse HEAD)
+          case "$ENGINE_REF_REQUESTED" in
+            devlocal|dev|test|alpha|main) ;;
+            *)
+              if ! [[ "$ENGINE_REF_REQUESTED" =~ ^[0-9a-f]{40}$ ]] \
+                || [ "$ENGINE_HEAD" != "$ENGINE_REF_REQUESTED" ] \
+                || ! git -C "$ENGINE_DIR" merge-base --is-ancestor "$ENGINE_HEAD" refs/remotes/origin/devlocal; then
+                rm -rf "$ENGINE_DIR"
+                echo "❌ The engine '$ENGINE_REF_REQUESTED' is neither a channel nor a commit of the devlocal branch of Struct8/CloudMan-Core."
+                exit 1
+              fi
+              ;;
+          esac
+          echo "⚙️ Engine scripts: $ENGINE_REF_REQUESTED, commit $ENGINE_HEAD"
+
+      # The Terraform version travels with the scripts, so a release that pins
+      # an engine commit pins its Terraform too. A commit from before the file
+      # existed runs 1.5.7, the version this file used to fix.
+      - name: 🔢 Engine Terraform Version
+        id: terraform_version
+        if: steps.manifest_check.outputs.skip != 'true' && steps.manifest_check.outputs.action != 'traffic'
+        shell: bash
+        run: |
+          VERSION=1.5.7
+          if [ -f .struct8-engine/terraform-version ]; then
+            VERSION=$(tr -d '[:space:]' < .struct8-engine/terraform-version)
+          fi
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "❌ terraform-version in the engine holds '$VERSION', which is not a Terraform version."
+            exit 1
+          fi
+          echo "version=$VERSION" >> $GITHUB_OUTPUT
 
       - name: 🛠️ Setup Terraform
         # Um run de traffic nao chama terraform nenhuma vez.
         if: steps.manifest_check.outputs.skip != 'true' && steps.manifest_check.outputs.action != 'traffic'
         uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3.1.2
         with:
-          terraform_version: "1.5.7"  # Adicione esta linha
+          terraform_version: ${{ steps.terraform_version.outputs.version }}
           terraform_wrapper: false    # Recomendado para scripts bash complexos como o seu
 
       - name: 🚀 Run Modular Pipeline

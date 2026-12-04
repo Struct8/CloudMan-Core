@@ -37,6 +37,16 @@ on:
         description: "App Token passed from caller"
         required: true
 
+      # 4. Versão dos scripts do engine
+      #
+      # A channel name or a full commit of `devlocal`, as in engine.yml. The
+      # checkout below used to name no ref, so it always ran `main`; "main" as
+      # the default keeps that for every caller that passes nothing.
+      engine_ref:
+        type: string
+        description: "Engine scripts: a channel (devlocal, dev, test, alpha, main) or a full commit of devlocal"
+        default: "main"
+
   workflow_dispatch:
     inputs:
       direction: { required: true }
@@ -46,6 +56,7 @@ on:
       target_repo: { required: true }
       target_branch: { default: "main" }
       git_token: { required: true }
+      engine_ref: { default: "main" }
 
 permissions:
   id-token: write   # Autenticação AWS
@@ -84,6 +95,31 @@ jobs:
         with:
           repository: Struct8/CloudMan-Core
           path: '.engine'
+          ref: ${{ inputs.engine_ref || 'main' }}
+          fetch-depth: 0
+
+      # Same check as "Verify Engine Commit" in engine.yml, which says why. Here
+      # it is the only check of the value: no step reads it before the checkout.
+      - name: 🔒 Verify Engine Commit
+        shell: bash
+        env:
+          ENGINE_DIR: .engine
+          ENGINE_REF_REQUESTED: ${{ inputs.engine_ref || 'main' }}
+        run: |
+          ENGINE_HEAD=$(git -C "$ENGINE_DIR" rev-parse HEAD)
+          case "$ENGINE_REF_REQUESTED" in
+            devlocal|dev|test|alpha|main) ;;
+            *)
+              if ! [[ "$ENGINE_REF_REQUESTED" =~ ^[0-9a-f]{40}$ ]] \
+                || [ "$ENGINE_HEAD" != "$ENGINE_REF_REQUESTED" ] \
+                || ! git -C "$ENGINE_DIR" merge-base --is-ancestor "$ENGINE_HEAD" refs/remotes/origin/devlocal; then
+                rm -rf "$ENGINE_DIR"
+                echo "❌ The engine '$ENGINE_REF_REQUESTED' is neither a channel nor a commit of the devlocal branch of Struct8/CloudMan-Core."
+                exit 1
+              fi
+              ;;
+          esac
+          echo "⚙️ Engine scripts: $ENGINE_REF_REQUESTED, commit $ENGINE_HEAD"
 
       # 3. CONFIGURAR AWS
       - name: 🔑 Configure AWS Credentials (OIDC)

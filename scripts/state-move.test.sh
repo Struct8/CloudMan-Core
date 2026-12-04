@@ -297,6 +297,22 @@ check "and the file each push sends is one serial above the state read" "src $((
 check "and both moved" "keep / x,y,z" \
   "$(holds "$repo/states/src.tfstate" | cut -d: -f2 | sed 's/terraform_data\.//g') / $(holds "$repo/states/dst.tfstate" | cut -d: -f2 | sed 's/terraform_data\.//g')"
 
+# A destination whose code reads a file of an external repository. The run
+# clones the repositories at the root and links `.external_modules` into the
+# folder of the state it runs from, the source; the destination's plan in the
+# check reads through a link of its own.
+repo=$(new_repo "x keep" "y")
+mkdir -p "$repo/.external_modules/lib"
+echo "packaged" > "$repo/.external_modules/lib/code.txt"
+echo 'resource "terraform_data" "ext" { input = file("${path.module}/.external_modules/lib/code.txt") }' >> "$repo/dst/main.tf"
+ln -s "$repo/.external_modules" "$repo/dst/.external_modules"
+( cd "$repo/dst" && "$TF" apply -auto-approve -input=false >/dev/null )
+rm -rf "$repo/dst/.external_modules"
+ln -s "$repo/.external_modules" "$repo/src/.external_modules"
+r=$(move "$repo" "" "$(spec dst terraform_data.x terraform_data.x)")
+check "a destination that reads an external repository plans through the clone" "yes" "$(contains 'STATUS=0' "$r")"
+check "and holds what came" "ext,x,y" "$(holds "$repo/states/dst.tfstate" | cut -d: -f2 | sed 's/terraform_data\.//g')"
+
 # ================================================================ refusals
 repo=$(new_repo "x y" "y")
 before_src=$(holds "$repo/states/src.tfstate"); before_dst=$(holds "$repo/states/dst.tfstate")

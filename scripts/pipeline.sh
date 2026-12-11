@@ -481,6 +481,17 @@ _publish_failure_file() {
 
 publish_plan_failure() {
     _publish_failure_file "$1" "$2" "$3" plan_result.json
+    # An import of the state's code waits for its own file, and everything that
+    # stops the plan stops it. `action` is run_terraform_process's, or
+    # publish_state_refusal's.
+    if [ "${action:-}" == "code_import" ]; then
+        publish_code_plan_failure "$1" "$2" "$3"
+    fi
+}
+
+# The file of a `code_import` run; see publish_code_plans.
+publish_code_plan_failure() {
+    _publish_failure_file "$1" "$2" "$3" code_plan.json
 }
 
 # Nome próprio, e não o do plan: o leitor de plan volta até 5 artefatos, e um
@@ -560,7 +571,7 @@ runs_without_backend() {
 publish_state_refusal() {
     local path="$1" action="$2" logfile="$3"
     case "$action" in
-        plan|drift) publish_plan_failure "$path" init "$logfile" ;;
+        plan|drift|code_import) publish_plan_failure "$path" init "$logfile" ;;
         apply)      publish_apply_failure "$path" apply "$logfile" ;;
         destroy)    publish_destroy_failure "$path" destroy "$logfile" ;;
         state_rm)   publish_state_rm_failure "$path" state_rm "$logfile" ;;
@@ -825,7 +836,7 @@ record_state_providers() {
     local path="$1" action="$2" file="" tmp="" state_json=""
 
     case "$action" in
-        plan|drift|apply|destroy|state_rm) ;;
+        plan|drift|code_import|apply|destroy|state_rm) ;;
         *) return 0 ;;
     esac
     [ -d .terraform ] || return 0
@@ -2156,6 +2167,137 @@ apply_traffic_split() {
 }
 
 # ==============================================================================
+# THE CODE OF A STATE THE CUSTOMER'S AGENT WRITES.
+#
+# The diagram draws such a state from its code, and the code stays in the
+# repository, written by the customer's agent. Two things about it only a run
+# can answer:
+#
+#   - what the code declares, which takes a plan: `code_import`, below;
+#   - that what is about to be applied is what the diagram checked:
+#     refuse_unchecked_code.
+#
+# Both read the state's `code` in the manifest:
+#   files  { "main.tf": "<sha256>", ... }, of the code the last check accepted
+#   base   the commit of that code, for a code import to plan it again
+# ==============================================================================
+
+# An archive with nothing in it, where the code names the one an imported Lambda
+# function points at. Returns 1 when there was nothing to write.
+write_imported_lambda_placeholder() {
+    grep -rqs "imported_lambda_placeholder.zip" --include="*.tf" . 2>/dev/null || return 1
+    [ ! -f "imported_lambda_placeholder.zip" ] || return 1
+    printf 'PK\005\006\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000' \
+        > imported_lambda_placeholder.zip
+}
+
+# Stops an apply of code the diagram did not check; see check-code-files.mjs. A
+# manifest that brings no list is the push of a state Struct8 writes, or of an
+# app older than the list, and is not stopped. Run from the state's folder.
+refuse_unchecked_code() {
+    local path="$1" action="$2" code_json="$3" label="$4" files="" status=0
+    files=$(printf '%s' "$code_json" | jq -c '.files // empty' 2>/dev/null) || files=""
+    [ -n "$files" ] || return 0
+
+    printf '%s' "$files" | node "$ENGINE_PATH/scripts/check-code-files.mjs" . > ./.struct8-live.log || status=$?
+    if [ $status -eq 0 ]; then
+        echo "✅ ${label} The code is the one the diagram checked."
+        return 0
+    fi
+    cat ./.struct8-live.log
+    publish_state_refusal "$path" "$action" "./.struct8-live.log"
+    return 1
+}
+
+# The plan of the code of one commit, from no state, written as
+# `<out>` in the state's folder and published. Run from the state's folder.
+#
+# WHY FROM NO STATE. The diagram is drawn from this plan, and two codes are
+# compared by theirs. A plan against the state changes with what was applied,
+# while the code did not: the values the cloud filled in would come and go from
+# the fields, and read as edits. What the code would do to the account is
+# plan_result.json, of the plan just made.
+#
+# WHY IN A COPY. It is the commit's own tree, so a module read through `../` is
+# the commit's too, and the folder of the state keeps the init it has.
+#
+# The override file sends Terraform to a local state, which does not exist
+# yet. Terraform takes a backend of an override file in place of the code's.
+_code_plan_of_commit() {
+    local path="$1" commit="$2" repo_root="$3" out="$4" label="$5"
+    local here tree folder status=0 stage=init
+    here=$(pwd)
+    tree=$(mktemp -d) || return 1
+    folder="$tree/$path"
+
+    if ! git -C "$repo_root" archive "$commit" 2>"$here/.struct8-code.log" | tar -x -C "$tree" || [ ! -d "$folder" ]; then
+        echo "Error: the commit ${commit} has no folder ${path}" >> "$here/.struct8-code.log"
+        _publish_failure_file "$path" checkout "$here/.struct8-code.log" "$out"
+        rm -rf "$tree" "$here/.struct8-code.log"
+        return 1
+    fi
+
+    (
+        cd "$folder" || exit 1
+        node "$ENGINE_PATH/scripts/code-plan.mjs" files . > "$tree/struct8-files.json" || exit 1
+        if [ -e "$here/.external_modules" ]; then
+            ln -sfn "$(readlink -f "$here/.external_modules")" .external_modules
+        fi
+        write_imported_lambda_placeholder || true
+        printf 'terraform {\n  backend "local" {}\n}\n' > struct8_no_state_override.tf
+        _stream_cmd terraform init -reconfigure -input=false || exit 1
+        echo plan > "$tree/struct8-stage"
+        _stream_cmd terraform plan -input=false -lock=false -out=struct8.code.tfplan || exit 1
+        echo show > "$tree/struct8-stage"
+        terraform show -json struct8.code.tfplan > "$tree/struct8-plan.json" 2>./.struct8-live.log || exit 1
+        echo redact > "$tree/struct8-stage"
+        node "$ENGINE_PATH/scripts/code-plan.mjs" publish "$tree/struct8-plan.json" "$tree/struct8-files.json" . \
+            "$commit" "$tree/struct8-out.json" 2>./.struct8-live.log || exit 1
+    ) || status=$?
+
+    if [ $status -eq 0 ] && cp "$tree/struct8-out.json" "./$out" && gzip -9 -f "./$out"; then
+        publish_engine_artifact "$path" "${out}.gz"
+        echo "✅ ${label} ${out}.gz ready (sensitive values removed)."
+    else
+        status=1
+        [ ! -f "$tree/struct8-stage" ] || stage=$(cat "$tree/struct8-stage")
+        _publish_failure_file "$path" "$stage" "$folder/.struct8-live.log" "$out"
+    fi
+    # The tree holds the plan with every value in it.
+    rm -rf "$tree" "./$out" "./${out}.gz" ./.struct8-code.log
+    return $status
+}
+
+# Publishes code_plan.json, of the code being imported, and
+# code_plan_base.json, of the code the diagram was last checked against, when
+# the manifest names its commit. A base that does not plan leaves a file that
+# says why and does not fail the run: the import goes on, and a person confirms
+# the code. Run from the state's folder.
+publish_code_plans() {
+    local path="$1" code_json="$2" repo_root="$3" label="$4" commit="" base=""
+    # One key for the two plans, which is what lets their fingerprints be
+    # compared, and drawn here so that nothing outside this run can try values
+    # against them.
+    local STRUCT8_FINGERPRINT_KEY
+    STRUCT8_FINGERPRINT_KEY=$(node -e 'process.stdout.write(require("crypto").randomBytes(32).toString("hex"))')
+    export STRUCT8_FINGERPRINT_KEY
+
+    commit=$(git -C "$repo_root" rev-parse HEAD) || return 1
+    echo "▶️ ${label} Planning the code from no state..."
+    _code_plan_of_commit "$path" "$commit" "$repo_root" code_plan.json "$label" || return 1
+
+    base=$(printf '%s' "$code_json" | jq -r '.base // empty' 2>/dev/null) || base=""
+    [[ "$base" =~ ^[0-9a-f]{40}$ ]] || return 0
+    echo "▶️ ${label} Planning the code of ${base:0:7}, the last one checked..."
+    # The checkout brings two commits.
+    if ! git -C "$repo_root" cat-file -e "${base}^{commit}" 2>/dev/null; then
+        git -C "$repo_root" fetch -q --depth 1 origin "$base" 2>/dev/null || true
+    fi
+    _code_plan_of_commit "$path" "$base" "$repo_root" code_plan_base.json "$label" || true
+    return 0
+}
+
+# ==============================================================================
 # FUNÇÃO PRINCIPAL: Execução do Terraform
 # ==============================================================================
 run_terraform_process() {
@@ -2186,6 +2328,10 @@ run_terraform_process() {
     # The manifest's `state_rm.move_to`, when the removal moves the resources to
     # another state (`move_to_state`). Empty for every other action.
     local state_mv_json=${9:-}
+    # The manifest's `code`, on a state whose code the customer's agent writes:
+    # `files`, what an apply may apply (refuse_unchecked_code), and `base`, the
+    # commit a code import compares with (publish_code_plans).
+    local code_json=${10:-}
     # The folder the manifest's state paths start from, for the destination of a
     # move: the subshell below goes into this state's own folder.
     local repo_root
@@ -2215,6 +2361,11 @@ run_terraform_process() {
         ls -la
         echo -e "${CYAN}---------------------------------------------------${NC}"
 
+        # Before anything that could change the account or the state.
+        if [ "$action" == "apply" ]; then
+            refuse_unchecked_code "$path" "$action" "$code_json" "$label" || exit 1
+        fi
+
         # ---------------------------------------------------------
         # PASSO 1: TERRAFORM INIT
         # ---------------------------------------------------------
@@ -2240,12 +2391,8 @@ run_terraform_process() {
         # ZIP vazio de 22 bytes, sem conteudo nenhum, e commita-lo seria
         # guardar um artefato que ninguem le. Escrito aqui, uma vez por
         # execucao, so quando a configuracao o menciona.
-        if grep -rqs "imported_lambda_placeholder.zip" --include="*.tf" . 2>/dev/null; then
-            if [ ! -f "imported_lambda_placeholder.zip" ]; then
-                printf 'PK\005\006\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000' \
-                    > imported_lambda_placeholder.zip
-                echo -e "${color}   wrote the placeholder archive an imported function points at${NC}"
-            fi
+        if write_imported_lambda_placeholder; then
+            echo -e "${color}   wrote the placeholder archive an imported function points at${NC}"
         fi
 
         # Limpa ambiente para garantir que o Init use apenas o profile
@@ -2292,7 +2439,7 @@ run_terraform_process() {
                 echo "to the bucket that holds the states."
             } | tee ./.struct8-live.log
             case "$action" in
-                plan|drift) publish_plan_failure "$path" init "./.struct8-live.log" ;;
+                plan|drift|code_import) publish_plan_failure "$path" init "./.struct8-live.log" ;;
                 apply)      publish_apply_failure "$path" apply "./.struct8-live.log" ;;
                 destroy)    publish_destroy_failure "$path" destroy "./.struct8-live.log" ;;
                 state_rm)   publish_state_rm_failure "$path" state_rm "./.struct8-live.log" ;;
@@ -2401,7 +2548,7 @@ run_terraform_process() {
             # Só plan e drift: é o arquivo que ESSAS duas ações publicam e que o
             # diagrama lê. Publicá-lo a partir de um apply faria a próxima
             # leitura de plan atribuir a um plan uma falha que não foi dele.
-            if [ "$action" == "plan" ] || [ "$action" == "drift" ]; then
+            if [ "$action" == "plan" ] || [ "$action" == "drift" ] || [ "$action" == "code_import" ]; then
                 publish_plan_failure "$path" init "./.struct8-live.log"
             # The removal's file is its own, so no other action's reader can
             # take this failure for its answer.
@@ -2687,7 +2834,7 @@ run_terraform_process() {
         # ---------------------------------------------------------
         echo -e "${color}▶️ ${label} Running terraform $action...${NC}"
 
-        if [ "$action" == "plan" ] || [ "$action" == "drift" ]; then
+        if [ "$action" == "plan" ] || [ "$action" == "drift" ] || [ "$action" == "code_import" ]; then
           # `drift` roda o MESMO plan, com uma pergunta diferente: -refresh-only
           # compara o state com a nuvem e ignora o que o código pede, então o que
           # sai é só o que mudou por fora. Sem ele, o plano responde as duas
@@ -2875,6 +3022,12 @@ run_terraform_process() {
           # jeito de a falha passar. Sai DEPOIS do rm acima, senão o .tfplan não
           # redigido ficaria no workspace.
           if [ $PLAN_STATUS -ne 0 ]; then exit $PLAN_STATUS; fi
+
+          # The import of the state's code: the same plan, whose result says what
+          # the code would do to the account, and the plans of the code alone.
+          if [ "$action" == "code_import" ]; then
+              publish_code_plans "$path" "$code_json" "$repo_root" "$label" || exit $?
+          fi
 
         elif [ "$action" == "apply" ]; then
           echo -e "${color}▶️ ${label} Running terraform apply...${NC}"
@@ -3400,7 +3553,7 @@ run_terraform_process() {
           # engine serves, and leaving one out would tell a client running an
           # older engine that the name is wrong, when what is wrong is the
           # engine version.
-          echo -e "${RED}❌ Unknown action '$action'. This engine serves: plan, drift, apply, destroy, import, read, scan, scan_cluster, compare_chart, traffic, state_rm.${NC}"
+          echo -e "${RED}❌ Unknown action '$action'. This engine serves: plan, drift, code_import, apply, destroy, import, read, scan, scan_cluster, compare_chart, traffic, state_rm.${NC}"
           exit 1
         fi
     )
@@ -3822,6 +3975,7 @@ SCH_ACTION=()
 SCH_TRAFFIC=()
 SCH_STATE_RM=()
 SCH_STATE_MV=()
+SCH_CODE=()
 SCH_DEPS=()
 SCH_STATUS=()
 SCH_PID=()
@@ -3908,6 +4062,7 @@ run_dependency_schedule() {
         SCH_TRAFFIC+=("$(echo "$state" | jq -c '.traffic // empty')")
         SCH_STATE_RM+=("$(echo "$state" | jq -r '(.state_rm.addresses? // []) | if type == "array" then .[] else empty end | strings')")
         SCH_STATE_MV+=("$(echo "$state" | jq -c '.state_rm.move_to? // empty')")
+        SCH_CODE+=("$(echo "$state" | jq -c '.code // empty')")
         SCH_DEPS+=("$(echo "$state" | jq -r '(.depends_on // [])[]')")
         SCH_STATUS+=("pending")
         SCH_PID+=("")
@@ -3963,7 +4118,7 @@ run_dependency_schedule() {
                     run_terraform_process "$path" "${SCH_ACTION[$k]:-$ACTION}" \
                         "${SCH_TARGET_AUTH[$k]}" "${SCH_PROVIDER[$k]}" "${SCH_ADD_AUTH[$k]}" \
                         "${SCH_TRAFFIC[$k]}" "${SCH_STATE_RM[$k]}" "${SCH_CREDENTIALS[$k]}" \
-                        "${SCH_STATE_MV[$k]}"
+                        "${SCH_STATE_MV[$k]}" "${SCH_CODE[$k]}"
                     echo "$?" > "$SCH_DONE_DIR/$k"
                 ) &
                 SCH_PID[$k]=$!
@@ -4088,6 +4243,8 @@ for (( i=0; i<$TOTAL_STAGES; i++ )); do
         state_rm_addresses=$(echo "$state" | jq -r '(.state_rm.addresses? // []) | if type == "array" then .[] else empty end | strings')
         # And where they go, when the removal moves them to another state.
         state_mv_json=$(echo "$state" | jq -c '.state_rm.move_to? // empty')
+        # About the code of a state the customer's agent writes.
+        code_json=$(echo "$state" | jq -c '.code // empty')
 
         if [ ! -d "$path" ]; then
              echo "⚠️  Directory $path does not exist. Skipping."
@@ -4104,7 +4261,7 @@ for (( i=0; i<$TOTAL_STAGES; i++ )); do
             # outcome to the wrong state would clear the badge of a resource that
             # is still being created.
             report_state_progress "$path" "running" "$STATE_INDEX" "$STATE_TOTAL"
-            run_terraform_process "$path" "$state_action" "$target_auth" "$provider" "$additional_auth" "$traffic" "$state_rm_addresses" "$credentials" "$state_mv_json" &
+            run_terraform_process "$path" "$state_action" "$target_auth" "$provider" "$additional_auth" "$traffic" "$state_rm_addresses" "$credentials" "$state_mv_json" "$code_json" &
             PAR_PIDS+=("$!")
             PAR_PATHS+=("$path")
             PAR_IDX+=("$STATE_INDEX")
@@ -4118,7 +4275,7 @@ for (( i=0; i<$TOTAL_STAGES; i++ )); do
             fi
         else
             report_state_progress "$path" "running" "$STATE_INDEX" "$STATE_TOTAL"
-            run_terraform_process "$path" "$state_action" "$target_auth" "$provider" "$additional_auth" "$traffic" "$state_rm_addresses" "$credentials" "$state_mv_json"
+            run_terraform_process "$path" "$state_action" "$target_auth" "$provider" "$additional_auth" "$traffic" "$state_rm_addresses" "$credentials" "$state_mv_json" "$code_json"
             if [ $? -ne 0 ]; then
                 report_state_progress "$path" "failed" "$STATE_INDEX" "$STATE_TOTAL"
                 failed=1

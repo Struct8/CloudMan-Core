@@ -76,6 +76,7 @@ fired() { bash "$runner" "$1" 2>/dev/null; }
 # --------------------------------------------------------------- the routing
 check "plan reaches the plan branch"        "BRANCH_1" "$(fired plan)"
 check "drift shares it, as -refresh-only"   "BRANCH_1" "$(fired drift)"
+check "code_import starts as a plan"        "BRANCH_1" "$(fired code_import)"
 check "apply reaches the apply branch"      "BRANCH_2" "$(fired apply)"
 check "import reaches the draft branch"     "BRANCH_3" "$(fired import)"
 check "read reaches THE SAME branch"        "BRANCH_3" "$(fired read)"

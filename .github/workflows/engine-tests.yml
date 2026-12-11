@@ -60,6 +60,12 @@ jobs:
       - name: Generated configuration sanitizer
         run: node scripts/sanitize-generated-config.test.mjs
 
+      - name: The code of a state, as a code import publishes it
+        run: node scripts/code-plan.test.mjs
+
+      - name: The plan of a state's code from no state
+        run: bash scripts/code-import.test.sh
+
       - name: Pipeline dispatch
         run: bash scripts/pipeline-dispatch.test.sh
 

@@ -47,7 +47,8 @@ ENGINE_PATH="$(cd "$HERE/.." && pwd)"
 # Where each case publishes: a folder of its own.
 published=""
 new_case() { published="$(mktemp -d -p "$work")"; }
-terraform() { "$TF" "$@"; }
+# The state of the folder is this file: its backend is a bucket that does not exist.
+terraform() { if [ "$1 ${2:-}" == "state pull" ]; then cat "$work/state.json"; else "$TF" "$@"; fi; }
 _stream_cmd() { "$@" > ./.struct8-live.log 2>&1; }
 publish_engine_artifact() { cp "$2" "$published/$2"; }
 _publish_failure_file() { { echo "stage=$2"; cat "$3"; } > "$published/$4.failure"; }
@@ -138,6 +139,66 @@ commit_all broken
 publish_code_plans "$state" '' "$repo" "[st]" > "$work/log" 2>&1
 check "code that does not plan fails the run" "1" "$?"
 check "with the reason, and no base asked for" "1 no" "$(grep -c 'nothing' "$published/code_plan.json.failure" | sed 's/^[1-9].*/1/') $(there code_plan_base.json.failure)"
+
+# ------------------------------------------------------------ the code Struct8 would write
+git -C "$repo" checkout -q HEAD~1 -- "$state/main.tf" && commit_all mended
+new_case
+generated() { node -e '
+  const [on, ...text] = process.argv.slice(1);
+  console.log(JSON.stringify({ generated: { files: { "main.tf": text.join("\n") }, ...(on === "yes" ? { on_state: true } : {}) }, base: "'"$base"'" }))' "$@"; }
+OURS='terraform {
+  backend "s3" {
+    bucket = "no-such-bucket"
+    key    = "k"
+    region = "us-east-1"
+  }
+}
+resource "terraform_data" "renamed" { input = "two" }
+resource "terraform_data" "in_module" { input = "m" }'
+echo '# left by init' > .terraform.lock.hcl
+publish_code_plans "$state" "$(generated no "$OURS")" "$repo" "[st]" > "$work/log" 2>&1
+check "the comparison ends well" "0" "$?"
+[ "$(there code_plan_generated.json.gz)" == yes ] || cat "$work/log" "$published"/*.failure 2>/dev/null
+check "with the plan of the code and of the generated code, and not the base" "yes yes no" \
+  "$(there code_plan.json.gz) $(there code_plan_generated.json.gz) $(there code_plan_base.json.gz)"
+check "the generated one has the generated resources only" "terraform_data.in_module:create terraform_data.renamed:create" \
+  "$(read_plan code_plan_generated.json 'p=>p.plan.resource_changes.map(r=>r.address+":"+r.change.actions).sort().join(" ")')"
+check "and its files" "main.tf true" "$(read_plan code_plan_generated.json 'p=>Object.keys(p.files).join(" ")+" "+p.files["main.tf"].includes("renamed")')"
+check "the code in the folder is the customer's" "2" "$(grep -c 'var.pw\|input = "two"' "$repo/$state/main.tf")"
+new_case
+publish_code_plans "$state" "$(generated no 'resource "terraform_data" "c" { input = nothing.here }')" "$repo" "[st]" > "$work/log" 2>&1
+check "a generated code that does not plan does not fail the run" "0" "$?"
+check "and says why in its own file" "yes yes" "$(there code_plan.json.gz) $(there code_plan_generated.json.failure)"
+new_case
+publish_code_plans "$state" '{"generated":{"files":{"../main.tf":"x"}}}' "$repo" "[st]" > "$work/log" 2>&1
+check "a file outside the folder is refused, with the reason" "stage=checkout 1" "$(head -n1 "$published/code_plan_generated.json.failure") $(grep -c 'does not take' "$published/code_plan_generated.json.failure")"
+
+# The state an apply of the customer's code left.
+applied="$(mktemp -d -p "$work")"
+sed '/backend "s3"/,/^  }/d; s#../../shared/m#./m#' "$repo/$state/main.tf" > "$applied/main.tf" && cp -r "$repo/shared/m" "$applied/m"
+(cd "$applied" && "$TF" init -input=false && "$TF" apply -input=false -auto-approve) > "$work/log" 2>&1 || cat "$work/log"
+cp "$applied/terraform.tfstate" "$work/state.json"
+before_state=$(cksum < "$work/state.json")
+MOVED='moved {
+  from = terraform_data.b
+  to   = terraform_data.renamed
+}
+moved {
+  from = module.m.terraform_data.in_module
+  to   = terraform_data.in_module
+}'
+new_case
+publish_code_plans "$state" "$(generated yes "$OURS" "$MOVED")" "$repo" "[st]" > "$work/log" 2>&1
+check "the comparison with the state ends well" "0" "$?"
+[ "$(there generated_plan_result.json.gz)" == yes ] || cat "$work/log" "$published"/*.failure 2>/dev/null
+check "only the resource the generated code does not have goes, and the two moved ones stay" \
+  "terraform_data.a:delete:- terraform_data.in_module:no-op:module.m.terraform_data.in_module terraform_data.renamed:no-op:terraform_data.b" \
+  "$(read_plan generated_plan_result.json 'p=>p.resource_changes.map(r=>[r.address,r.change.actions,r.previous_address??"-"].join(":")).sort().join(" ")')"
+check "no other plan is made" "no no" "$(there code_plan.json.gz) $(there code_plan_generated.json.gz)"
+check "with its mark, and no secret" "1 false" "$(read_plan generated_plan_result.json 'p=>p.struct8_generated_plan+" "+/hunter/.test(JSON.stringify(p))')"
+check "the state is as it was" "$before_state" "$(cksum < "$work/state.json")"
+rm -f .terraform.lock.hcl
+check "and nothing of it stays in the folder" "main.tf manifest.json " "$(ls -A "$repo/$state" | tr '\n' ' ')"
 
 # ------------------------------------------------------------ the apply
 cd "$repo/$state" || exit 1

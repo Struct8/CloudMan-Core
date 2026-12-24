@@ -32,6 +32,13 @@
 // file carries, per attribute, an HMAC of the value (`sensitive_fingerprints`)
 // with a key this run draws, uses on both plans and forgets.
 //
+// THE CODE STRUCT8 WOULD WRITE (`code.generated` of the manifest). A state whose
+// code the customer writes can be handed to Struct8, and before that its generated
+// code is compared with theirs: planned from no state like the other one, with the
+// same provider versions, and then against a copy of the state. `place` puts it in
+// the place of the code, in the copy of the commit that is planned; `on-state` is
+// the redaction of the second plan, whose shape is plan_result.json's.
+//
 // Usage:
 //   node code-plan.mjs files <folder>
 //       the files of the code and their hashes, as JSON on stdout. Run before
@@ -40,6 +47,9 @@
 //       <plan.json> is `terraform show -json`; <folder> is where init ran, read
 //       for the code of the modules it downloaded. STRUCT8_FINGERPRINT_KEY is
 //       the key of the fingerprints.
+//   node code-plan.mjs place <folder> <lock file>
+//       the generated code on stdin, as { "files": { "main.tf": "..." } }.
+//   node code-plan.mjs on-state <plan.json> <commit> <out.json>
 
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -56,7 +66,9 @@ const NOT_CODE = new Set([
 	'scan_inventory.json',
 	'scan_inventory.json.gz',
 	'cluster_inventory.json',
-	'cluster_inventory.json.gz'
+	'cluster_inventory.json.gz',
+	'.struct8-live.log',
+	'struct8_versions_override.tf'
 ]);
 const NOT_CODE_FOLDERS = new Set(['.git', '.terraform', '.external_modules']);
 
@@ -165,6 +177,54 @@ export function downloadedModules(folder) {
 		out[key] = text;
 	}
 	return out;
+}
+
+// ---------------------------------------------------------------------------
+// The code Struct8 would write
+// ---------------------------------------------------------------------------
+
+/** Terraform's own files. What else the code reads (a script, a template) stays. */
+const TERRAFORM_FILE = /\.(tf|tf\.json|tfvars|tfvars\.json)$/;
+
+/** The path of a generated file, or an error: it comes from a manifest anyone who writes to the repository can edit. */
+function generatedPath(relative) {
+	const steps = relative.split('/');
+	const plain = steps.every((s) => s && s !== '.' && s !== '..' && s !== '.terraform' && !/[\\:\0]/.test(s));
+	if (!plain || !/\.tf$/.test(relative)) throw new Error(`the generated code has a file the folder does not take: ${relative}`);
+	return relative;
+}
+
+/**
+ * The provider versions a lock file chose, as an override of `required_providers`:
+ * two codes planned with two versions of a provider differ by the version too.
+ * The local name is the last part of the address, the one the generator writes.
+ * Two providers of one name (`a/x`, `b/x`) are left out, for the code to say which.
+ */
+export function pinnedVersions(lockText) {
+	const found = [...lockText.matchAll(/^provider\s+"([^"]+)"\s*\{\s*version\s*=\s*"([^"]+)"/gm)].map(([, source, version]) => ({
+		source,
+		version,
+		name: source.split('/').at(-1)
+	}));
+	const once = found.filter((p) => found.filter((o) => o.name === p.name).length === 1);
+	const entries = once.map((p) => `    ${p.name} = {\n      source  = "${p.source}"\n      version = "${p.version}"\n    }\n`);
+	return entries.length ? `terraform {\n  required_providers {\n${entries.join('')}  }\n}\n` : '';
+}
+
+/** Puts the generated code in the place of the code of a folder. */
+export function placeGeneratedCode(folder, files) {
+	const paths = Object.keys(files ?? {}).map(generatedPath);
+	if (!paths.length) throw new Error('the manifest brings no generated code');
+	for (const relative of codeFilePaths(folder)) if (TERRAFORM_FILE.test(relative)) fs.rmSync(path.join(folder, relative));
+	const root = fs.realpathSync(folder);
+	for (const relative of paths) {
+		const file = path.join(root, relative);
+		fs.mkdirSync(path.dirname(file), { recursive: true });
+		// A link of the repository can lead out of the copy.
+		const inside = path.relative(root, fs.realpathSync(path.dirname(file)));
+		if (inside.startsWith('..') || path.isAbsolute(inside)) throw new Error(`the generated file ${relative} would leave the folder`);
+		fs.writeFileSync(file, String(files[relative]));
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -389,6 +449,61 @@ export function codePlan({ plan, code, modules, commit, key }) {
 	};
 }
 
+/** Adds to `out` every text a tree of marks covers. */
+function sensitiveTexts(value, sensitive, out) {
+	if (value === null || value === undefined || !marksAny(sensitive)) return;
+	if (typeof value === 'string') out.add(value);
+	else if (typeof value === 'object') {
+		for (const [k, v] of Object.entries(value)) sensitiveTexts(v, sensitive === true ? true : sensitive[k], out);
+	}
+}
+
+/**
+ * What the generated code would do to the resources of the state: each change, with
+ * every sensitive value replaced as plan_result.json replaces it (pipeline.sh). A
+ * marker says whether the value is the same on both sides, which is the question here.
+ * Terraform does not mark the copy a resource keeps of a sensitive value in another of
+ * its attributes, and a state holds those copies, so an equal text is replaced too.
+ *
+ * `struct8_generated_plan` tells this file from plan_result.json: a server that does
+ * not know this name answers with that one, and there the code of the customer changes
+ * nothing, which read as this file would say that the generated code changes nothing.
+ */
+export function planOnState(plan, commit) {
+	const same = (a, b) => JSON.stringify(ordered(a ?? null)) === JSON.stringify(ordered(b ?? null));
+	const secrets = new Set();
+	for (const { change } of plan.resource_changes ?? []) {
+		sensitiveTexts(change?.before, change?.before_sensitive, secrets);
+		sensitiveTexts(change?.after, change?.after_sensitive, secrets);
+	}
+	const redact = (value, twin, sensitive, side) => {
+		if (sensitive === true || (typeof value === 'string' && secrets.has(value))) {
+			return same(value, twin) ? '__REDACTED_SAME__' : `__REDACTED_${side}__`;
+		}
+		if (isObject(value)) {
+			return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, redact(v, isObject(twin) ? twin[k] : null, sensitive?.[k], side)]));
+		}
+		if (Array.isArray(value)) return value.map((v, i) => redact(v, Array.isArray(twin) ? twin[i] : null, sensitive?.[i], side));
+		return value;
+	};
+	return {
+		struct8_generated_plan: 1,
+		terraform_version: plan.terraform_version,
+		timestamp: plan.timestamp ?? new Date().toISOString(),
+		commit,
+		resource_changes: (plan.resource_changes ?? [])
+			.filter((rc) => rc.mode === 'managed')
+			.map((rc) => ({
+				...rc,
+				change: {
+					...rc.change,
+					before: redact(rc.change?.before, rc.change?.after, rc.change?.before_sensitive, 'BEFORE'),
+					after: redact(rc.change?.after, rc.change?.before, rc.change?.after_sensitive, 'AFTER')
+				}
+			}))
+	};
+}
+
 function main() {
 	const [command, ...args] = process.argv.slice(2);
 	if (command === 'files' && args.length === 1) {
@@ -409,7 +524,25 @@ function main() {
 		fs.writeFileSync(out, JSON.stringify(answer));
 		return;
 	}
-	throw new Error('usage: code-plan.mjs files <folder> | publish <plan.json> <files.json> <folder> <commit> <out.json>');
+	if (command === 'place' && args.length === 2) {
+		const [folder, lock] = args;
+		placeGeneratedCode(folder, JSON.parse(fs.readFileSync(0, 'utf-8')).files);
+		if (fs.existsSync(lock)) {
+			const text = fs.readFileSync(lock, 'utf-8');
+			fs.writeFileSync(path.join(folder, '.terraform.lock.hcl'), text);
+			fs.writeFileSync(path.join(folder, 'struct8_versions_override.tf'), pinnedVersions(text));
+		}
+		return;
+	}
+	if (command === 'on-state' && args.length === 3) {
+		const [planPath, commit, out] = args;
+		fs.writeFileSync(out, JSON.stringify(planOnState(JSON.parse(fs.readFileSync(planPath, 'utf-8')), commit)));
+		return;
+	}
+	throw new Error(
+		'usage: code-plan.mjs files <folder> | publish <plan.json> <files.json> <folder> <commit> <out.json> | ' +
+			'place <folder> <lock file> | on-state <plan.json> <commit> <out.json>'
+	);
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

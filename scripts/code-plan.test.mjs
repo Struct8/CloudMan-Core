@@ -8,7 +8,7 @@
 // Usage:
 //   node scripts/code-plan.test.mjs
 
-import { blockOf, codePlan, readCodeFiles, redactPlan, sensitiveFingerprints, strip } from './code-plan.mjs';
+import { blockOf, codePlan, pinnedVersions, placeGeneratedCode, planOnState, readCodeFiles, redactPlan, sensitiveFingerprints, strip } from './code-plan.mjs';
 import { differences } from './check-code-files.mjs';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -184,9 +184,46 @@ try {
 		const answer = run(bad);
 		check(`a list that cannot be read (${bad || 'empty'}) refuses`, answer.status === 2 && answer.stdout.startsWith('Error:'), answer);
 	}
+
+	// --- The code Struct8 would write ----------------------------------------------
+	write('terraform.tfvars', 'v = 1\n');
+	write('modules/net/extra.tf.json', '{}');
+	const refusedPath = (name) => {
+		try {
+			placeGeneratedCode(work, { [name]: '' });
+			return false;
+		} catch {
+			return fs.existsSync(path.join(work, 'main.tf'));
+		}
+	};
+	for (const bad of ['../main.tf', '/main.tf', 'a/../../main.tf', 'a\\b.tf', 'C:/x.tf', '.terraform/x.tf', 'boot.sh', '']) {
+		check(`a generated file at "${bad}" is refused, and the code stays`, refusedPath(bad));
+	}
+	placeGeneratedCode(work, { 'main.tf': '# ours\n', 'modules/ours/main.tf': '# module\n' });
+	const now = readCodeFiles(work);
+	check('the generated code takes the place of every Terraform file, and what the code reads stays', same(Object.keys(now.hashes), ['boot.sh', 'logo.png', 'main.tf', 'modules/net/manifest.json', 'modules/ours/main.tf']), Object.keys(now.hashes));
+	check('with its own text', now.files['main.tf'] === '# ours\n');
 } finally {
 	fs.rmSync(work, { recursive: true, force: true });
 }
+
+const locked = (source, version) => `provider "registry.terraform.io/${source}" {\n  version     = "${version}"\n  constraints = ">= 1.0.0"\n  hashes = []\n}\n`;
+const pins = pinnedVersions(locked('hashicorp/aws', '6.1.0') + locked('a/x', '1.0.0') + locked('b/x', '2.0.0'));
+check('the versions of the lock file, exact', pins.includes('aws = {\n      source  = "registry.terraform.io/hashicorp/aws"\n      version = "6.1.0"'), pins);
+check('and not of two providers with one name', !/\bx = /.test(pins));
+check('a lock file with no provider pins nothing', pinnedVersions('') === '');
+
+const change = (before, after, before_sensitive, after_sensitive) => ({ address: 'aws_x.y', mode: 'managed', change: { actions: ['update'], before, after, before_sensitive, after_sensitive } });
+const onState = planOnState({ terraform_version: '1.5.7', prior_state: { password: SECRET }, resource_changes: [
+	change({ p: SECRET, q: { r: SECRET }, n: 1, copy: [SECRET] }, { p: SECRET, q: { r: 'new' }, n: 2, copy: [SECRET] }, { p: true, q: { r: true } }, { p: true, q: { r: true } }),
+	{ address: 'data.aws_x.z', mode: 'data', change: { after: SECRET } }
+] }, 'abc');
+const { before: was, after: is } = onState.resource_changes[0].change;
+check('against the state: a sensitive value that stays', was.p === '__REDACTED_SAME__' && is.p === '__REDACTED_SAME__');
+check('one that changes', was.q.r === '__REDACTED_BEFORE__' && is.q.r === '__REDACTED_AFTER__');
+check('and the rest as it is', was.n === 1 && is.n === 2);
+check('the copy of a sensitive value, which Terraform does not mark', is.copy[0] === '__REDACTED_SAME__', is);
+check('with a mark no other file has, and no secret', onState.struct8_generated_plan === 1 && onState.commit === 'abc' && !JSON.stringify(onState).includes(SECRET), onState);
 
 console.log(failures ? `\n${failures} FAIL` : '\nALL PASS');
 process.exit(failures ? 1 : 0);

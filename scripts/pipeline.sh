@@ -2178,8 +2178,11 @@ apply_traffic_split() {
 #     refuse_unchecked_code.
 #
 # Both read the state's `code` in the manifest:
-#   files  { "main.tf": "<sha256>", ... }, of the code the last check accepted
-#   base   the commit of that code, for a code import to plan it again
+#   files      { "main.tf": "<sha256>", ... }, of the code the last check accepted
+#   base       the commit of that code, for a code import to plan it again
+#   generated  { files: { "main.tf": "<text>", ... }, on_state }, the code Struct8
+#              would write for the state, for a code import to compare with the
+#              customer's (publish_code_plans)
 # ==============================================================================
 
 # An archive with nothing in it, where the code names the one an imported Lambda
@@ -2223,8 +2226,12 @@ refuse_unchecked_code() {
 #
 # The override file sends Terraform to a local state, which does not exist
 # yet. Terraform takes a backend of an override file in place of the code's.
+#
+# `generated` is the manifest's `code.generated`: the plan is of that code, in the
+# place of the commit's. `state_file` is a copy of the state to plan it against,
+# from which <out> says what that code would do to each resource.
 _code_plan_of_commit() {
-    local path="$1" commit="$2" repo_root="$3" out="$4" label="$5"
+    local path="$1" commit="$2" repo_root="$3" out="$4" label="$5" generated="${6:-}" state_file="${7:-}"
     local here tree folder status=0 stage=init
     here=$(pwd)
     tree=$(mktemp -d) || return 1
@@ -2239,11 +2246,19 @@ _code_plan_of_commit() {
 
     (
         cd "$folder" || exit 1
+        if [ -n "$generated" ]; then
+            echo checkout > "$tree/struct8-stage"
+            printf '%s' "$generated" | node "$ENGINE_PATH/scripts/code-plan.mjs" place . "$here/.terraform.lock.hcl" \
+                2>./.struct8-live.log || exit 1
+            echo init > "$tree/struct8-stage"
+        fi
         node "$ENGINE_PATH/scripts/code-plan.mjs" files . > "$tree/struct8-files.json" || exit 1
         if [ -e "$here/.external_modules" ]; then
             ln -sfn "$(readlink -f "$here/.external_modules")" .external_modules
         fi
         write_imported_lambda_placeholder || true
+        # `terraform.tfstate` is where a local backend with no path reads the state.
+        [ -z "$state_file" ] || cp "$state_file" ./terraform.tfstate || exit 1
         printf 'terraform {\n  backend "local" {}\n}\n' > struct8_no_state_override.tf
         _stream_cmd terraform init -reconfigure -input=false || exit 1
         echo plan > "$tree/struct8-stage"
@@ -2251,8 +2266,13 @@ _code_plan_of_commit() {
         echo show > "$tree/struct8-stage"
         terraform show -json struct8.code.tfplan > "$tree/struct8-plan.json" 2>./.struct8-live.log || exit 1
         echo redact > "$tree/struct8-stage"
-        node "$ENGINE_PATH/scripts/code-plan.mjs" publish "$tree/struct8-plan.json" "$tree/struct8-files.json" . \
-            "$commit" "$tree/struct8-out.json" 2>./.struct8-live.log || exit 1
+        if [ -n "$state_file" ]; then
+            node "$ENGINE_PATH/scripts/code-plan.mjs" on-state "$tree/struct8-plan.json" "$commit" "$tree/struct8-out.json" \
+                2>./.struct8-live.log || exit 1
+        else
+            node "$ENGINE_PATH/scripts/code-plan.mjs" publish "$tree/struct8-plan.json" "$tree/struct8-files.json" . \
+                "$commit" "$tree/struct8-out.json" 2>./.struct8-live.log || exit 1
+        fi
     ) || status=$?
 
     if [ $status -eq 0 ] && cp "$tree/struct8-out.json" "./$out" && gzip -9 -f "./$out"; then
@@ -2273,8 +2293,16 @@ _code_plan_of_commit() {
 # the manifest names its commit. A base that does not plan leaves a file that
 # says why and does not fail the run: the import goes on, and a person confirms
 # the code. Run from the state's folder.
+#
+# A manifest with `code.generated` asks for the comparison with the code Struct8
+# would write, in two runs. The first publishes code_plan.json and, of the generated
+# code, code_plan_generated.json. The app tells from the two which resource is which,
+# and the second (`on_state`) publishes generated_plan_result.json: that code, now
+# with the moved and import blocks, against a COPY of the state, so nothing locks the
+# state and nothing can write to it. A generated code that does not plan is an answer
+# about that code, and does not fail the run.
 publish_code_plans() {
-    local path="$1" code_json="$2" repo_root="$3" label="$4" commit="" base=""
+    local path="$1" code_json="$2" repo_root="$3" label="$4" commit="" base="" generated="" state_file=""
     # One key for the two plans, which is what lets their fingerprints be
     # compared, and drawn here so that nothing outside this run can try values
     # against them.
@@ -2283,8 +2311,27 @@ publish_code_plans() {
     export STRUCT8_FINGERPRINT_KEY
 
     commit=$(git -C "$repo_root" rev-parse HEAD) || return 1
+    generated=$(printf '%s' "$code_json" | jq -c '.generated // empty' 2>/dev/null) || generated=""
+    if [ -n "$generated" ] && [ "$(printf '%s' "$generated" | jq -r '.on_state // empty')" == "true" ]; then
+        echo "▶️ ${label} Planning the code Struct8 would write against a copy of the state..."
+        state_file="$(mktemp -d)/struct8.tfstate" || return 1
+        if terraform state pull > "$state_file" 2>./.struct8-live.log; then
+            _code_plan_of_commit "$path" "$commit" "$repo_root" generated_plan_result.json "$label" "$generated" "$state_file" || true
+        else
+            _publish_failure_file "$path" show ./.struct8-live.log generated_plan_result.json
+        fi
+        # The state, with every value in it.
+        rm -rf "$(dirname "$state_file")" ./.struct8-live.log
+        return 0
+    fi
+
     echo "▶️ ${label} Planning the code from no state..."
     _code_plan_of_commit "$path" "$commit" "$repo_root" code_plan.json "$label" || return 1
+    if [ -n "$generated" ]; then
+        echo "▶️ ${label} Planning the code Struct8 would write from no state..."
+        _code_plan_of_commit "$path" "$commit" "$repo_root" code_plan_generated.json "$label" "$generated" || true
+        return 0
+    fi
 
     base=$(printf '%s' "$code_json" | jq -r '.base // empty' 2>/dev/null) || base=""
     [[ "$base" =~ ^[0-9a-f]{40}$ ]] || return 0

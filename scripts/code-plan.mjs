@@ -50,6 +50,8 @@
 //   node code-plan.mjs place <folder> <lock file>
 //       the generated code on stdin, as { "files": { "main.tf": "..." } }.
 //   node code-plan.mjs on-state <plan.json> <commit> <out.json>
+//   node code-plan.mjs without-imports <folder>
+//       takes the import blocks out of the code of a copy planned from no state.
 
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -224,6 +226,110 @@ export function placeGeneratedCode(folder, files) {
 		const inside = path.relative(root, fs.realpathSync(path.dirname(file)));
 		if (inside.startsWith('..') || path.isAbsolute(inside)) throw new Error(`the generated file ${relative} would leave the folder`);
 		fs.writeFileSync(file, String(files[relative]));
+	}
+}
+
+// ---------------------------------------------------------------------------
+// The import blocks
+// ---------------------------------------------------------------------------
+
+/** After a string, a comment or a heredoc that starts at `i`; `i` itself when none does. */
+function afterText(text, i) {
+	const two = text.slice(i, i + 2);
+	if (text[i] === '#' || two === '//') {
+		const end = text.indexOf('\n', i);
+		return end < 0 ? text.length : end;
+	}
+	if (two === '/*') {
+		const end = text.indexOf('*/', i + 2);
+		return end < 0 ? text.length : end + 2;
+	}
+	if (two === '<<') {
+		const open = /^<<-?([\p{L}_][\p{L}\p{N}_-]*)[^\S\n]*\n/u.exec(text.slice(i, i + 300));
+		if (!open) return i;
+		for (let line = i + open[0].length; line < text.length; ) {
+			const end = text.indexOf('\n', line);
+			const stop = end < 0 ? text.length : end;
+			if (text.slice(line, stop).trim() === open[1]) return stop;
+			line = stop + 1;
+		}
+		return text.length;
+	}
+	if (text[i] !== '"') return i;
+	for (let at = i + 1; at < text.length; at++) {
+		if (text[at] === '\\') at++;
+		else if (text[at] === '"') return at + 1;
+		// `$${` is the text `${`; `${` opens an expression, which can hold strings.
+		else if (/^(\$\$|%%)\{/.test(text.slice(at, at + 3))) at += 2;
+		else if (/^[$%]\{/.test(text.slice(at, at + 2))) at = afterBraces(text, at + 1) - 1;
+	}
+	return text.length;
+}
+
+/** After the brace that closes the one at `i`, or the end of the text. */
+function afterBraces(text, i) {
+	let depth = 0;
+	while (i < text.length) {
+		const next = afterText(text, i);
+		if (next > i) {
+			i = next;
+			continue;
+		}
+		if (text[i] === '{') depth++;
+		else if (text[i] === '}' && --depth === 0) return i + 1;
+		i++;
+	}
+	return text.length;
+}
+
+/**
+ * A `.tf` file without its import blocks. The lines they took stay, empty, for
+ * an error of Terraform to name the line of the customer's file.
+ */
+export function withoutImportBlocks(text) {
+	let out = '';
+	let kept = 0;
+	let i = 0;
+	while (i < text.length) {
+		const next = afterText(text, i);
+		if (next > i) {
+			i = next;
+			continue;
+		}
+		// At the root of the file, where only blocks are: everything in braces is skipped.
+		const open = /^import[^\S\n]*\{/.exec(text.slice(i, i + 100));
+		if (open && !/[\p{L}\p{N}_-]/u.test(text[i - 1] ?? '')) {
+			const end = afterBraces(text, i + open[0].length - 1);
+			out += text.slice(kept, i) + text.slice(i, end).replace(/[^\r\n]/g, '');
+			kept = i = end;
+		} else i = text[i] === '{' ? afterBraces(text, i) : i + 1;
+	}
+	return out + text.slice(kept);
+}
+
+/**
+ * Takes the import blocks out of the code of a folder. An import is a question
+ * about the state and the account. In a plan from no state, an id that refers to
+ * another resource is unknown and Terraform refuses the plan, and with any other
+ * id the resource comes with the values the account has, and not as the code
+ * declares it. Terraform takes the block in the root module only.
+ */
+export function removeImportBlocks(folder) {
+	for (const entry of fs.readdirSync(folder, { withFileTypes: true })) {
+		const file = path.join(folder, entry.name);
+		if (!entry.isFile() || !/\.tf(\.json)?$/.test(entry.name)) continue;
+		const text = fs.readFileSync(file, 'utf-8');
+		let now = text;
+		if (entry.name.endsWith('.tf')) now = withoutImportBlocks(text);
+		else {
+			try {
+				const { import: imports, ...rest } = JSON.parse(text);
+				if (imports !== undefined) now = JSON.stringify(rest, null, 2);
+			} catch {
+				// Terraform says what is wrong with the file.
+			}
+		}
+		if (now !== text) fs.writeFileSync(file, now);
 	}
 }
 
@@ -539,9 +645,13 @@ function main() {
 		fs.writeFileSync(out, JSON.stringify(planOnState(JSON.parse(fs.readFileSync(planPath, 'utf-8')), commit)));
 		return;
 	}
+	if (command === 'without-imports' && args.length === 1) {
+		removeImportBlocks(args[0]);
+		return;
+	}
 	throw new Error(
 		'usage: code-plan.mjs files <folder> | publish <plan.json> <files.json> <folder> <commit> <out.json> | ' +
-			'place <folder> <lock file> | on-state <plan.json> <commit> <out.json>'
+			'place <folder> <lock file> | on-state <plan.json> <commit> <out.json> | without-imports <folder>'
 	);
 }
 

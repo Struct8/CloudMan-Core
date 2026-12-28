@@ -2258,7 +2258,13 @@ _code_plan_of_commit() {
         fi
         write_imported_lambda_placeholder || true
         # `terraform.tfstate` is where a local backend with no path reads the state.
-        [ -z "$state_file" ] || cp "$state_file" ./terraform.tfstate || exit 1
+        if [ -n "$state_file" ]; then
+            cp "$state_file" ./terraform.tfstate || exit 1
+        else
+            # An import block asks about the state and the account; see removeImportBlocks.
+            # The files published, read above, keep it.
+            node "$ENGINE_PATH/scripts/code-plan.mjs" without-imports . 2>./.struct8-live.log || exit 1
+        fi
         printf 'terraform {\n  backend "local" {}\n}\n' > struct8_no_state_override.tf
         _stream_cmd terraform init -reconfigure -input=false || exit 1
         echo plan > "$tree/struct8-stage"

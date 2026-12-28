@@ -8,7 +8,7 @@
 // Usage:
 //   node scripts/code-plan.test.mjs
 
-import { blockOf, codePlan, pinnedVersions, placeGeneratedCode, planOnState, readCodeFiles, redactPlan, sensitiveFingerprints, strip } from './code-plan.mjs';
+import { blockOf, codePlan, pinnedVersions, placeGeneratedCode, planOnState, readCodeFiles, redactPlan, sensitiveFingerprints, strip, withoutImportBlocks, removeImportBlocks } from './code-plan.mjs';
 import { differences } from './check-code-files.mjs';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -224,6 +224,29 @@ check('one that changes', was.q.r === '__REDACTED_BEFORE__' && is.q.r === '__RED
 check('and the rest as it is', was.n === 1 && is.n === 2);
 check('the copy of a sensitive value, which Terraform does not mark', is.copy[0] === '__REDACTED_SAME__', is);
 check('with a mark no other file has, and no secret', onState.struct8_generated_plan === 1 && onState.commit === 'abc' && !JSON.stringify(onState).includes(SECRET), onState);
+
+// The import blocks, out of a code planned from no state.
+const IMPORT = 'import {\n  to = aws_x.y["}"]\n  id = "${aws_x.z.id}/${lookup({ a = "}" }, "a")}" # }\n}';
+const blank = '\n'.repeat(IMPORT.split('\n').length - 1);
+const around = (block) => `resource "aws_x" "y" {\n  text = "$\${ {"\n  doc = <<-EOT\n    import {\n    { "\n  EOT\n}\n${block}\n# import {\n/* import { */\noutput "import" { value = 1 }\n`;
+check('an import block leaves, with its lines', withoutImportBlocks(around(IMPORT)) === around(blank), withoutImportBlocks(around(IMPORT)));
+check('and nothing else does', withoutImportBlocks(around('')) === around(''));
+check('one in a single line, and with for_each', withoutImportBlocks('import { for_each = { a = "1" }\n to = aws_x.y[each.key]\n id = each.value }\nlocals {}\n') === '\n\n\nlocals {}\n');
+check('one of each two together', withoutImportBlocks(`${IMPORT}\n${IMPORT}\nlocals {}\n`) === `${blank}\n${blank}\nlocals {}\n`);
+check('the line endings of the file stay', withoutImportBlocks('import {\r\n  id = "a"\r\n}\r\nlocals {}\r\n') === '\r\n\r\n\r\nlocals {}\r\n');
+check('a nested block or an argument named import stays', ((t) => withoutImportBlocks(t) === t)('module "a" {\n  import {\n  }\n  x = { import = {} }\n}\nmy-import {\n}\n'));
+const imports = fs.mkdtempSync(path.join(os.tmpdir(), 'code-imports-'));
+try {
+	fs.writeFileSync(path.join(imports, 'a.tf.json'), JSON.stringify({ import: [{ to: 'aws_x.y', id: '1' }], locals: { b: 1 } }));
+	fs.writeFileSync(path.join(imports, 'broken.tf.json'), '{ "import": ');
+	fs.writeFileSync(path.join(imports, 'notes.md'), IMPORT);
+	removeImportBlocks(imports);
+	const read = (name) => fs.readFileSync(path.join(imports, name), 'utf-8');
+	check('the JSON form too', same(JSON.parse(read('a.tf.json')), { locals: { b: 1 } }));
+	check('a file that does not parse, or is not code, stays', read('broken.tf.json') === '{ "import": ' && read('notes.md') === IMPORT);
+} finally {
+	fs.rmSync(imports, { recursive: true, force: true });
+}
 
 console.log(failures ? `\n${failures} FAIL` : '\nALL PASS');
 process.exit(failures ? 1 : 0);

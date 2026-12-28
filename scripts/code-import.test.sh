@@ -140,8 +140,31 @@ publish_code_plans "$state" '' "$repo" "[st]" > "$work/log" 2>&1
 check "code that does not plan fails the run" "1" "$?"
 check "with the reason, and no base asked for" "1 no" "$(grep -c 'nothing' "$published/code_plan.json.failure" | sed 's/^[1-9].*/1/') $(there code_plan_base.json.failure)"
 
+# ------------------------------------------------------------ code with import blocks
+# The first id is another resource's, unknown with no state; the second is a text, and
+# Terraform would read that object from the account.
+git -C "$repo" checkout -q HEAD~1 -- "$state/main.tf"
+cat >> "$repo/$state/main.tf" <<'TF'
+import {
+  to = terraform_data.b
+  id = terraform_data.a.id
+}
+TF
+printf 'resource "terraform_data" "c" {}\nimport {\n  to = terraform_data.c\n  id = "in-the-account"\n}\n' > "$repo/$state/imports.tf"
+commit_all imports
+new_case
+publish_code_plans "$state" "{\"base\":\"$(git rev-parse HEAD)\"}" "$repo" "[st]" > "$work/log" 2>&1
+check "code with import blocks plans" "0" "$?"
+[ "$(there code_plan.json.gz)" == yes ] || cat "$work/log" "$published"/*.failure 2>/dev/null
+check "and its resources are creations too" "module.m.terraform_data.in_module:create: terraform_data.a:create: terraform_data.b:create: terraform_data.c:create:" \
+  "$(read_plan code_plan.json 'p=>p.plan.resource_changes.map(r=>r.address+":"+r.change.actions+":"+(r.change.importing?"imported":"")).sort().join(" ")')"
+check "in the base as well" "yes" "$(there code_plan_base.json.gz)"
+check "the published files keep the blocks, and the folder too" "true true 2" \
+  "$(read_plan code_plan.json 'p=>/import \{/.test(p.files["main.tf"])+" "+/import \{/.test(p.files["imports.tf"])') $(cat "$repo/$state"/*.tf | grep -c '^import {')"
+git -C "$repo" rm -q -- "$state/imports.tf"
+
 # ------------------------------------------------------------ the code Struct8 would write
-git -C "$repo" checkout -q HEAD~1 -- "$state/main.tf" && commit_all mended
+git -C "$repo" checkout -q HEAD~2 -- "$state/main.tf" && commit_all mended
 new_case
 generated() { node -e '
   const [on, ...text] = process.argv.slice(1);
@@ -199,6 +222,16 @@ check "with its mark, and no secret" "1 false" "$(read_plan generated_plan_resul
 check "the state is as it was" "$before_state" "$(cksum < "$work/state.json")"
 rm -f .terraform.lock.hcl
 check "and nothing of it stays in the folder" "main.tf manifest.json " "$(ls -A "$repo/$state" | tr '\n' ' ')"
+
+# Against the state, the import blocks are the question.
+new_case
+publish_code_plans "$state" "$(generated yes "$OURS" "$MOVED" 'resource "terraform_data" "late" {}
+import {
+  to = terraform_data.late
+  id = "late"
+}')" "$repo" "[st]" > "$work/log" 2>&1
+check "an import of the generated code is in the plan against the state" "late" \
+  "$(read_plan generated_plan_result.json 'p=>p.resource_changes.find(r=>r.address==="terraform_data.late").change.importing?.id')"
 
 # ------------------------------------------------------------ the apply
 cd "$repo/$state" || exit 1

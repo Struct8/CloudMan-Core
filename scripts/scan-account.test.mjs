@@ -1441,5 +1441,95 @@ try {
 	fs.rmSync(dir7, { recursive: true, force: true });
 }
 
+// ------------------------------------- what a REST API calls
+//
+// No sweep answers `AWS::ApiGateway::Method`, so an API arrived with its routes and
+// no connection to the functions it calls (952133486861/sa-east-1, 2027-01-01).
+const dir8 = fs.mkdtempSync(path.join(os.tmpdir(), 'struct8-scan-api-'));
+try {
+	const ANSWERS_API = {
+		...ANSWERS,
+		'cloudcontrol list-resources AWS::ApiGateway::RestApi': [
+			{ ResourceDescriptions: [{ Identifier: 'api1', Properties: '{}' }] }
+		],
+		'cloudcontrol list-resources AWS::ApiGateway::Resource {"RestApiId":"api1"}': [
+			{
+				ResourceDescriptions: ['api1|root1', 'api1|res1'].map((Identifier) => ({ Identifier, Properties: '{}' }))
+			}
+		],
+		'apigateway get-resources': [
+			{
+				items: [
+					{ id: 'root1', path: '/' },
+					{
+						id: 'res1',
+						parentId: 'root1',
+						path: '/orders/{id+}',
+						resourceMethods: {
+							POST: {
+								methodResponses: { 200: {} },
+								methodIntegration: { type: 'AWS', integrationResponses: { 200: {}, 400: {} } }
+							},
+							GET: {}
+						}
+					}
+				]
+			}
+		]
+	};
+	const stubApi = stub.replace(
+		`const __ANSWERS = ${JSON.stringify(ANSWERS)};`,
+		`const __ANSWERS = ${JSON.stringify(ANSWERS_API)};`
+	);
+	check('the REST-API-run stub was built from the same shape as the main one', stubApi !== stub);
+	fs.writeFileSync(path.join(dir8, 'scan-account.mjs'), patched(stubApi));
+	fs.writeFileSync(
+		path.join(dir8, 'scan_scope.json'),
+		JSON.stringify({
+			region: R,
+			vpcIds: [],
+			tagFilters: [],
+			cfnTypes: ['AWS::ApiGateway::RestApi'],
+			cfnChildTypes: [
+				{ type: 'AWS::ApiGateway::Resource', parent: 'AWS::ApiGateway::RestApi', model: 'RestApiId' }
+			]
+		})
+	);
+	execFileSync('node', ['scan-account.mjs'], { cwd: dir8, encoding: 'utf-8', stdio: 'pipe' });
+
+	const out8 = JSON.parse(fs.readFileSync(path.join(dir8, 'scan_inventory.json'), 'utf-8'));
+	const idsOf = (type) =>
+		out8.items.filter((i) => i.terraformTypeHint === type).map((i) => i.importId).sort().join(' ');
+	const route = (id) => out8.items.find((i) => i.cfnType === 'AWS::ApiGateway::Resource' && i.importId === id);
+
+	check(
+		'each method of a route is a row, under the id Terraform imports it by',
+		idsOf('aws_api_gateway_method') === 'api1/res1/GET api1/res1/POST',
+		idsOf('aws_api_gateway_method')
+	);
+	check(
+		'a method with an integration has a row for it, and one without has none',
+		idsOf('aws_api_gateway_integration') === 'api1/res1/POST',
+		idsOf('aws_api_gateway_integration')
+	);
+	check(
+		'and the one without it says that it has none',
+		out8.items.filter((i) => i.lacks).map((i) => `${i.importId} ${i.lacks}`).join() === 'api1/res1/GET aws_api_gateway_integration'
+	);
+	check('the responses of the method are rows', idsOf('aws_api_gateway_method_response') === 'api1/res1/POST/200');
+	check(
+		'and so are those of the integration',
+		idsOf('aws_api_gateway_integration_response') === 'api1/res1/POST/200 api1/res1/POST/400'
+	);
+	check('a route is named after its path', route('api1|res1')?.nameHint === 'orders_id', JSON.stringify(route('api1|res1')));
+	check(
+		'the root route, which AWS creates with the API, is marked as such',
+		route('api1|root1')?.isDefault === true && route('api1|res1')?.isDefault === undefined,
+		JSON.stringify(route('api1|root1'))
+	);
+} finally {
+	fs.rmSync(dir8, { recursive: true, force: true });
+}
+
 console.log(failures === 0 ? '\nALL CASES PASSED' : `\n${failures} CASE(S) FAILED`);
 process.exit(failures === 0 ? 0 : 1);

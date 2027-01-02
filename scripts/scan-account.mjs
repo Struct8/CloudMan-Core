@@ -1404,6 +1404,72 @@ if (cfnTypes.includes('AWS::Events::Rule')) {
 	}
 }
 
+// ------------------------------- layer 2, off the VPC: what a REST API calls
+//
+// A method of an API Gateway REST API and its integration are what connect a route
+// to the Lambda function, queue or URL it calls. CloudFormation has one type for
+// them, `AWS::ApiGateway::Method`, and it has no LIST handler, so no sweep answers
+// them. Measured on 952133486861/sa-east-1 (2027-01-01): an API that calls five
+// functions arrived with its routes and no connection to any of them.
+//
+// `get-resources --embed methods` answers every route of an API with its methods,
+// their integrations and the responses of both: one call per API (the CLI walks the
+// pages). Each becomes the row of the resource Terraform keeps for it, under the
+// identifier the provider imports it by.
+//
+// A METHOD WITH NO INTEGRATION SAYS SO (`lacks`). The account can hold one, and the
+// diagram asks every method for an integration: without this, Struct8 cannot tell
+// an account that has none from an import that lost it.
+//
+// THE ROOT ROUTE IS MARKED, NOT DROPPED HERE. AWS creates `/` with the API, and
+// Terraform reads it as `root_resource_id` of the API: `aws_api_gateway_resource`
+// requires a path part, and the root has none. `isDefault` is the field Struct8
+// already reads for what came with something else. Its methods are rows like any
+// other.
+//
+// THE ROUTES GET THE NAME OF THEIR PATH. Cloud Control answers a route as
+// `<api>|<id>` and nothing else, and the id was the name it got on the diagram.
+const named = (text) => text.replace(/[^A-Za-z0-9_-]+/g, '_').replace(/^_+|_+$/g, '') || 'root';
+for (const api of items.filter((i) => i.cfnType === 'AWS::ApiGateway::RestApi' && i.importId)) {
+	const answer = aws('apigateway', 'get-resources', [
+		'--rest-api-id',
+		String(api.importId),
+		'--embed',
+		'methods'
+	]);
+	for (const route of answer?.items ?? []) {
+		if (!route.id) continue;
+		const path = named(String(route.path ?? ''));
+		const row = items.find(
+			(i) => i.cfnType === 'AWS::ApiGateway::Resource' && i.importId === `${api.importId}|${route.id}`
+		);
+		if (row) {
+			if (route.path === '/') row.isDefault = true;
+			else row.nameHint = path;
+		}
+		for (const [verb, method] of Object.entries(route.resourceMethods ?? {})) {
+			const id = `${api.importId}/${route.id}/${verb}`;
+			const name = `${path}_${verb}`;
+			const child = (terraformTypeHint, importId, nameHint, more = {}) =>
+				items.push({ arn: '', terraformTypeHint, importId, nameHint, ...more });
+			child(
+				'aws_api_gateway_method',
+				id,
+				name,
+				method?.methodIntegration ? {} : { lacks: ['aws_api_gateway_integration'] }
+			);
+			for (const status of Object.keys(method?.methodResponses ?? {})) {
+				child('aws_api_gateway_method_response', `${id}/${status}`, `${name}_${status}`);
+			}
+			if (!method?.methodIntegration) continue;
+			child('aws_api_gateway_integration', id, name);
+			for (const status of Object.keys(method.methodIntegration.integrationResponses ?? {})) {
+				child('aws_api_gateway_integration_response', `${id}/${status}`, `${name}_${status}`);
+			}
+		}
+	}
+}
+
 const caller = aws('sts', 'get-caller-identity');
 
 fs.writeFileSync(
